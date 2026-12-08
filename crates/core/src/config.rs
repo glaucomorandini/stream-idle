@@ -66,6 +66,7 @@ channels = []
 # "auto": watch random live channels from the list, each until it goes offline.
 # "manual": slot N watches manual[N]; while that channel is offline the slot
 # runs as auto, and it switches back as soon as the channel is live again.
+# Use "" for a slot without a pick, e.g. manual = ["", "channel2"].
 mode = "auto"
 slots = 2
 manual = []
@@ -105,9 +106,23 @@ impl PlatformConfig {
             bail!("[{name}] slots must be between 1 and {MAX_SLOTS}");
         }
         self.channels = dedup(self.channels.iter().map(|c| channel_name(c)));
-        self.manual = dedup(self.manual.iter().map(|c| channel_name(c)));
+        self.manual = manual_picks(&self.manual);
         Ok(())
     }
+}
+
+/// Keeps positions ("" = no pick for that slot), blanks repeated picks and
+/// drops trailing blanks.
+fn manual_picks(raw: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for name in raw.iter().map(|c| channel_name(c)) {
+        let repeated = !name.is_empty() && out.contains(&name);
+        out.push(if repeated { String::new() } else { name });
+    }
+    while out.last().is_some_and(String::is_empty) {
+        out.pop();
+    }
+    out
 }
 
 fn dedup(names: impl Iterator<Item = String>) -> Vec<String> {
@@ -189,6 +204,63 @@ pub fn load(path: &std::path::Path) -> Result<Config> {
     Config::parse(&text)
 }
 
+impl Config {
+    /// The config as TOML, in the same commented layout as [`TEMPLATE`].
+    pub fn to_toml(&self) -> String {
+        let header = TEMPLATE.split("[twitch]").next().unwrap_or_default();
+        format!(
+            "{header}{}\n{}",
+            self.twitch.to_toml("twitch"),
+            self.kick.to_toml("kick")
+        )
+    }
+}
+
+impl PlatformConfig {
+    fn to_toml(&self, name: &str) -> String {
+        let list = |v: &[String]| {
+            let items: Vec<String> = v
+                .iter()
+                .map(|s| toml::Value::String(s.clone()).to_string())
+                .collect();
+            format!("[{}]", items.join(", "))
+        };
+        let mode = match self.mode {
+            Mode::Auto => "auto",
+            Mode::Manual => "manual",
+        };
+        format!(
+            "[{name}]\nenabled = {}\nchannels = {}\nmode = \"{mode}\"\nslots = {}\nmanual = {}\n",
+            self.enabled,
+            list(&self.channels),
+            self.slots,
+            list(&self.manual)
+        )
+    }
+}
+
+/// Validates and writes the config atomically (temp file + rename, mode 0600).
+pub fn save(path: &std::path::Path, cfg: &Config) -> Result<()> {
+    let text = cfg.to_toml();
+    Config::parse(&text)?;
+    if let Some(dir) = path.parent() {
+        private_dir(dir)?;
+    }
+    let tmp = path.with_extension("toml.tmp");
+    {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .with_context(|| format!("cannot write {}", tmp.display()))?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, path).with_context(|| format!("cannot replace {}", path.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,5 +292,26 @@ mod tests {
         assert!(Config::parse("[twitch]\nslots = 11").is_err());
         assert!(Config::parse("[twitch]\nmode = \"random\"").is_err());
         assert!(Config::parse("[twitch]\nchanels = []").is_err());
+    }
+
+    #[test]
+    fn manual_picks_keep_their_slot() {
+        let cfg = Config::parse(
+            "[twitch]\nmode = \"manual\"\nmanual = [\"\", \"B\", \"b\", \"c\", \"\"]",
+        )
+        .unwrap();
+        assert_eq!(cfg.twitch.manual, ["", "b", "", "c"]);
+    }
+
+    #[test]
+    fn to_toml_round_trips() {
+        let mut cfg = Config::default();
+        cfg.twitch.channels = vec!["kennzy".into(), "we\"ird".into()];
+        cfg.twitch.mode = Mode::Manual;
+        cfg.twitch.manual = vec!["kennzy".into()];
+        cfg.kick.enabled = false;
+        cfg.kick.slots = 3;
+        assert_eq!(Config::parse(&cfg.to_toml()).unwrap(), cfg);
+        assert!(cfg.to_toml().starts_with("# stream-idle configuration"));
     }
 }

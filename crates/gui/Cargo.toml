@@ -1,0 +1,20 @@
+[package]
+name = "stream-idle-gui"
+description = "stream-idle window: channel lists, slots, status and logins"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[[bin]]
+name = "stream-idle"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+eframe = { version = "0.38.0", default-features = false, features = ["glow", "wayland", "x11", "default_fonts", "clipboard"] }
+stream-idle-core.workspace = true
+tao = "0.38.0"
+tokio.workspace = true
+webkit2gtk = { version = "3.1", features = ["v2_38"] }
+wry = "0.58.2"
+zeroize.workspace = true

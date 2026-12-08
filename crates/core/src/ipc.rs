@@ -66,7 +66,9 @@ pub struct SlotStatus {
 
 pub fn socket_path() -> Result<PathBuf> {
     match std::env::var_os("XDG_RUNTIME_DIR") {
-        Some(dir) if !dir.is_empty() => Ok(PathBuf::from(dir).join("stream-idle").join("daemon.sock")),
+        Some(dir) if !dir.is_empty() => {
+            Ok(PathBuf::from(dir).join("stream-idle").join("daemon.sock"))
+        }
         _ => bail!("XDG_RUNTIME_DIR is not set"),
     }
 }

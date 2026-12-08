@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Result, anyhow, bail};
 use stream_idle_core::ipc::{self, Request};
-use stream_idle_core::kick::Kick;
+use stream_idle_core::login::{self, clean_pasted_token, describe_token};
 use stream_idle_core::{secrets, twitch};
 use zeroize::Zeroizing;
 
@@ -54,9 +54,8 @@ pub fn twitch_logout() -> Result<()> {
     Ok(())
 }
 
-// Kick's login has a captcha and 2FA, so the session_token of a browser login
-// is pasted. A login window returns in the GUI (it needs a memory cap: the
-// embedded WebKit grew to ~19 GB on kick.com in the spike).
+// Kick's login has a captcha and 2FA: from the terminal, the session_token of
+// a browser login is pasted. The GUI (`stream-idle`) has a login window.
 pub fn kick_login() -> Result<()> {
     let raw = Zeroizing::new(rpassword::prompt_password(
         "Paste your kick.com session_token cookie (input is hidden): ",
@@ -65,21 +64,7 @@ pub fn kick_login() -> Result<()> {
     if token.is_empty() {
         bail!("nothing was pasted: nothing saved");
     }
-    // The cookie is URL-encoded ("123%7Cabc"); try it as-is, then decoded ("123|abc").
-    let mut candidates = vec![token.clone()];
-    if token.contains("%7C") || token.contains("%7c") {
-        candidates.push(Zeroizing::new(
-            token.replace("%7C", "|").replace("%7c", "|"),
-        ));
-    }
-    let accepted = runtime()?.block_on(async {
-        for c in candidates {
-            if let Some(name) = Kick::new(&c)?.me().await? {
-                return anyhow::Ok(Some((c, name)));
-            }
-        }
-        anyhow::Ok(None)
-    })?;
+    let accepted = runtime()?.block_on(login::kick_accept(&token))?;
     let Some((token, name)) = accepted else {
         return Err(anyhow!(
             "Kick did not accept this token: nothing saved.\n  What was read: {}",
@@ -106,50 +91,5 @@ pub fn kick_logout() -> Result<()> {
 fn notify_daemon() {
     if ipc::send(&Request::CredentialsChanged).is_ok() {
         println!("The running daemon picked up the change.");
-    }
-}
-
-/// Accepts the bare value, `session_token=value`, quotes and stray whitespace.
-fn clean_pasted_token(raw: &str) -> Zeroizing<String> {
-    let t = raw.trim();
-    let t = t.strip_prefix("session_token=").unwrap_or(t);
-    Zeroizing::new(
-        t.trim_matches(|c: char| c == '"' || c == '\'' || c.is_whitespace())
-            .to_owned(),
-    )
-}
-
-/// Shape of a token for troubleshooting, without revealing it.
-fn describe_token(t: &str) -> String {
-    let digits = t.chars().take_while(char::is_ascii_digit).count();
-    let shape = if t.starts_with("kat_") {
-        "starts with kat_ (expected shape)"
-    } else if digits > 0 && (t[digits..].starts_with("%7C") || t[digits..].starts_with('|')) {
-        "number then %7C (expected shape)"
-    } else {
-        "unexpected shape: copy the whole Value of the session_token cookie"
-    };
-    format!("{} characters, {shape}", t.chars().count())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{clean_pasted_token, describe_token};
-
-    #[test]
-    fn pasted_token_is_cleaned() {
-        assert_eq!(
-            clean_pasted_token("  session_token=123%7Cabc \n").as_str(),
-            "123%7Cabc"
-        );
-        assert_eq!(clean_pasted_token("\"kat_xyz\"").as_str(), "kat_xyz");
-    }
-
-    #[test]
-    fn token_shape_is_described_without_the_value() {
-        assert!(describe_token("123%7Cabc").contains("number then %7C"));
-        assert!(describe_token("kat_secret").contains("kat_"));
-        assert!(!describe_token("kat_secret").contains("secret"));
-        assert!(describe_token("hello").contains("unexpected"));
     }
 }

@@ -47,7 +47,7 @@ pub fn candidates(cfg: &PlatformConfig) -> Vec<String> {
     let mut all = cfg.channels.clone();
     if cfg.mode == Mode::Manual {
         for m in &cfg.manual {
-            if !all.contains(m) {
+            if !m.is_empty() && !all.contains(m) {
                 all.push(m.clone());
             }
         }
@@ -76,7 +76,7 @@ pub fn assign(
     // 1. Live manual picks claim their own slot, even if another slot held them.
     if cfg.mode == Mode::Manual {
         for (i, pick) in cfg.manual.iter().take(n).enumerate() {
-            if is_live(pick) && taken.insert(pick.clone()) {
+            if !pick.is_empty() && is_live(pick) && taken.insert(pick.clone()) {
                 out[i] = Some(pick.clone());
             }
         }
@@ -216,6 +216,16 @@ mod tests {
         assert_eq!(candidates(&c), ["a", "b"]);
         let out = assign(&c, live(&["z"]), &[], &mut Rng::new(1));
         assert_eq!(out, slots(&[None]));
+    }
+
+    #[test]
+    fn blank_manual_pick_leaves_the_slot_on_auto() {
+        let c = cfg(&["a", "b"], Mode::Manual, 2, &["", "b"]);
+        assert_eq!(candidates(&c), ["a", "b"]);
+        let out = assign(&c, live(&["a", "b"]), &[], &mut Rng::new(1));
+        assert_eq!(out, slots(&[Some("a"), Some("b")]));
+        assert!(!holds_manual_pick(&c, 0, out[0].as_deref()));
+        assert!(holds_manual_pick(&c, 1, out[1].as_deref()));
     }
 
     #[test]

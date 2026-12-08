@@ -1,0 +1,476 @@
+//! The main window: one column per platform with login, channel list, mode,
+//! slots and live status. "Save and apply" writes config.toml and tells the
+//! daemon to reload it.
+
+use std::path::PathBuf;
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Result, anyhow};
+use eframe::egui::{self, Color32, RichText};
+use stream_idle_core::config::{self, Config, MAX_SLOTS, Mode, PAYING_SLOTS, PlatformConfig};
+use stream_idle_core::ipc::{self, PlatformStatus, Request};
+use zeroize::Zeroizing;
+
+use crate::work::{self, DaemonView, Job, Shared, lock};
+
+const GREEN: Color32 = Color32::from_rgb(110, 200, 120);
+const RED: Color32 = Color32::from_rgb(230, 110, 100);
+const AMBER: Color32 = Color32::from_rgb(230, 180, 90);
+/// Height of the channel box and the channel status list before they scroll.
+const LIST_HEIGHT: f32 = 180.0;
+
+pub fn run() -> Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("stream-idle")
+            .with_app_id("stream-idle")
+            .with_inner_size([940.0, 720.0])
+            .with_min_inner_size([700.0, 480.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "stream-idle",
+        options,
+        Box::new(|cc| Ok(Box::new(App::new(cc.egui_ctx.clone())))),
+    )
+    .map_err(|e| anyhow!("cannot open the window: {e}"))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Platform {
+    Twitch,
+    Kick,
+}
+
+impl Platform {
+    fn name(self) -> &'static str {
+        match self {
+            Platform::Twitch => "Twitch",
+            Platform::Kick => "Kick",
+        }
+    }
+
+    fn idx(self) -> usize {
+        self as usize
+    }
+}
+
+/// Editable copy of one platform's config.
+#[derive(Clone, PartialEq)]
+struct Edit {
+    enabled: bool,
+    /// One channel per line (commas and spaces also separate).
+    channels: String,
+    mode: Mode,
+    slots: usize,
+    /// One entry per slot; "" = no pick.
+    manual: Vec<String>,
+}
+
+impl Edit {
+    fn from(p: &PlatformConfig) -> Self {
+        Self {
+            enabled: p.enabled,
+            channels: p.channels.join("\n"),
+            mode: p.mode,
+            slots: p.slots,
+            manual: p.manual.clone(),
+        }
+    }
+
+    fn channel_list(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for name in self
+            .channels
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .map(config::channel_name)
+        {
+            if !name.is_empty() && !out.contains(&name) {
+                out.push(name);
+            }
+        }
+        out
+    }
+
+    fn to_config(&self) -> PlatformConfig {
+        let mut manual = self.manual.clone();
+        manual.truncate(self.slots);
+        PlatformConfig {
+            enabled: self.enabled,
+            channels: self.channel_list(),
+            mode: self.mode,
+            slots: self.slots,
+            manual,
+        }
+    }
+}
+
+pub struct App {
+    path: PathBuf,
+    saved: Config,
+    edits: [Edit; 2],
+    load_error: Option<String>,
+    save_msg: Option<Result<String, String>>,
+    daemon: Shared<DaemonView>,
+    refresh: Sender<()>,
+    jobs: [Shared<Job>; 2],
+    kick_paste: Zeroizing<String>,
+    show_paste: bool,
+    confirm_logout: [bool; 2],
+}
+
+impl App {
+    fn new(ctx: egui::Context) -> Self {
+        let (cfg, path, load_error) = match config::load_or_create() {
+            Ok((Ok(cfg), path, _)) => (cfg, path, None),
+            Ok((Err(e), path, _)) => (Config::default(), path, Some(format!("{e:#}"))),
+            Err(e) => (
+                Config::default(),
+                config::config_path().unwrap_or_default(),
+                Some(format!("{e:#}")),
+            ),
+        };
+        let daemon: Shared<DaemonView> = Arc::default();
+        let refresh = work::poll_status(ctx, daemon.clone());
+        Self {
+            path,
+            edits: [Edit::from(&cfg.twitch), Edit::from(&cfg.kick)],
+            saved: cfg,
+            load_error,
+            save_msg: None,
+            daemon,
+            refresh,
+            jobs: [
+                Arc::new(Mutex::new(Job::Idle)),
+                Arc::new(Mutex::new(Job::Idle)),
+            ],
+            kick_paste: Zeroizing::new(String::new()),
+            show_paste: false,
+            confirm_logout: [false, false],
+        }
+    }
+
+    /// The edits, normalized the same way a saved file is read back.
+    fn edited_config(&self) -> Config {
+        let raw = Config {
+            twitch: self.edits[0].to_config(),
+            kick: self.edits[1].to_config(),
+        };
+        Config::parse(&raw.to_toml()).unwrap_or(raw)
+    }
+
+    fn save(&mut self) {
+        let cfg = self.edited_config();
+        self.save_msg = Some(match config::save(&self.path, &cfg) {
+            Err(e) => Err(format!("Not saved: {e:#}")),
+            Ok(()) => {
+                // Re-read so the edits show the normalized names.
+                let cfg = config::load(&self.path).unwrap_or(cfg);
+                self.edits = [Edit::from(&cfg.twitch), Edit::from(&cfg.kick)];
+                self.saved = cfg;
+                self.load_error = None;
+                match ipc::send(&Request::Reload) {
+                    Ok(_) => Ok("Saved and applied.".into()),
+                    Err(_) => {
+                        Ok("Saved. The daemon is not running: it uses this when it starts.".into())
+                    }
+                }
+            }
+        });
+        let _ = self.refresh.send(());
+    }
+
+    fn platform_ui(&mut self, ui: &mut egui::Ui, p: Platform) {
+        let status = lock(&self.daemon).status.as_ref().map(|s| match p {
+            Platform::Twitch => s.twitch.clone(),
+            Platform::Kick => s.kick.clone(),
+        });
+        ui.heading(p.name());
+        self.account_ui(ui, p, status.as_ref());
+        ui.separator();
+
+        let edit = &mut self.edits[p.idx()];
+        ui.checkbox(&mut edit.enabled, format!("Farm {} points", p.name()));
+        ui.label("Channels, one per line (names or links):");
+        // Long lists scroll inside the box instead of growing past the screen.
+        egui::ScrollArea::vertical()
+            .id_salt(("channels-edit", p.idx()))
+            .max_height(LIST_HEIGHT)
+            .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut edit.channels)
+                        .desired_rows(6)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("channel1\nchannel2"),
+                );
+            });
+        ui.horizontal(|ui| {
+            ui.label("Mode:");
+            ui.radio_value(&mut edit.mode, Mode::Auto, "Auto (random live)");
+            ui.radio_value(&mut edit.mode, Mode::Manual, "Manual");
+        });
+        ui.horizontal(|ui| {
+            ui.label("Slots:");
+            ui.add(egui::DragValue::new(&mut edit.slots).range(1..=MAX_SLOTS));
+            if edit.slots > PAYING_SLOTS {
+                ui.colored_label(AMBER, format!("only {PAYING_SLOTS} earn points at once"));
+            }
+        });
+        if edit.mode == Mode::Manual {
+            let channels = edit.channel_list();
+            edit.manual
+                .resize(edit.slots.max(edit.manual.len()), String::new());
+            for i in 0..edit.slots {
+                ui.horizontal(|ui| {
+                    ui.label(format!("Slot {}:", i + 1));
+                    let pick = &mut edit.manual[i];
+                    let shown = if pick.is_empty() {
+                        "(auto)".to_owned()
+                    } else {
+                        pick.clone()
+                    };
+                    egui::ComboBox::from_id_salt(("manual", p.idx(), i))
+                        .selected_text(shown)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(pick, String::new(), "(auto)");
+                            for c in &channels {
+                                ui.selectable_value(pick, c.clone(), c.as_str());
+                            }
+                        });
+                });
+            }
+            ui.weak("A slot runs as auto while its pick is offline, and switches back when it goes live.");
+        }
+        ui.separator();
+        status_ui(
+            ui,
+            p.name(),
+            status.as_ref(),
+            &self.edits[p.idx()].channel_list(),
+        );
+    }
+
+    fn account_ui(&mut self, ui: &mut egui::Ui, p: Platform, status: Option<&PlatformStatus>) {
+        let job = lock(&self.jobs[p.idx()]).clone();
+        match status {
+            Some(s) => {
+                let color = match s.state.as_str() {
+                    "farming" => GREEN,
+                    "login expired" | "not logged in" | "error" => RED,
+                    _ => AMBER,
+                };
+                let who = s
+                    .account
+                    .as_deref()
+                    .map(|a| format!(" as {a}"))
+                    .unwrap_or_default();
+                ui.colored_label(color, format!("{}{who}", s.state));
+            }
+            None => {
+                ui.weak("Login state unknown (daemon not running).");
+            }
+        }
+
+        let busy = job.busy();
+        let ctx = ui.ctx().clone();
+        let (job_ref, refresh) = (&self.jobs[p.idx()], &self.refresh);
+        ui.horizontal(|ui| {
+            if ui.add_enabled(!busy, egui::Button::new("Log in")).clicked() {
+                self.confirm_logout[p.idx()] = false;
+                match p {
+                    Platform::Twitch => work::twitch_login(&ctx, job_ref, refresh),
+                    Platform::Kick => work::kick_login_window(&ctx, job_ref, refresh),
+                }
+            }
+            if p == Platform::Kick
+                && ui
+                    .add_enabled(!busy, egui::Button::new("Paste token"))
+                    .clicked()
+            {
+                self.show_paste = !self.show_paste;
+            }
+            if self.confirm_logout[p.idx()] {
+                if ui
+                    .button(RichText::new("Confirm log out").color(RED))
+                    .clicked()
+                {
+                    self.confirm_logout[p.idx()] = false;
+                    match p {
+                        Platform::Twitch => work::twitch_logout(&ctx, job_ref, refresh),
+                        Platform::Kick => work::kick_logout(&ctx, job_ref, refresh),
+                    }
+                }
+                if ui.button("Cancel").clicked() {
+                    self.confirm_logout[p.idx()] = false;
+                }
+            } else if ui
+                .add_enabled(!busy, egui::Button::new("Log out"))
+                .clicked()
+            {
+                self.confirm_logout[p.idx()] = true;
+            }
+        });
+
+        if p == Platform::Kick && self.show_paste {
+            ui.label("kick.com → F12 → Application → Cookies → session_token → copy the Value:");
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut *self.kick_paste)
+                        .password(true)
+                        .desired_width(220.0)
+                        .hint_text("session_token"),
+                );
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Save token"))
+                    .clicked()
+                {
+                    let raw = Zeroizing::new(std::mem::take(&mut *self.kick_paste));
+                    self.show_paste = false;
+                    work::kick_paste(&ctx, job_ref, refresh, raw);
+                }
+            });
+        }
+
+        match job {
+            Job::Idle => {}
+            Job::Running(msg) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(msg);
+                });
+            }
+            Job::Code { code, uri } => {
+                ui.label(format!("Enter this code at {uri}:"));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&code).monospace().size(26.0).strong());
+                    if ui.button("Copy").clicked() {
+                        ui.ctx().copy_text(code.clone());
+                    }
+                    if ui.button("Open page").clicked() {
+                        work::open_url(&uri);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.weak("Waiting for you to approve…");
+                });
+            }
+            Job::Done(msg) => {
+                ui.colored_label(GREEN, msg);
+            }
+            Job::Failed(msg) => {
+                ui.colored_label(RED, msg);
+            }
+        }
+    }
+}
+
+fn status_ui(ui: &mut egui::Ui, id: &str, status: Option<&PlatformStatus>, channels: &[String]) {
+    let Some(s) = status else {
+        return;
+    };
+    ui.label(RichText::new("Watching now").strong());
+    if s.slots.is_empty() {
+        ui.weak("nothing");
+    }
+    for (i, slot) in s.slots.iter().enumerate() {
+        let name = slot.channel.as_deref().unwrap_or("(empty: nothing live)");
+        let balance = slot
+            .channel
+            .as_ref()
+            .and_then(|c| s.balances.get(c))
+            .map(|b| format!("  {b} pts"))
+            .unwrap_or_default();
+        let manual = if slot.manual { "  [manual]" } else { "" };
+        ui.label(format!("{}. {name}{balance}{manual}", i + 1));
+    }
+    ui.label(format!("Earned since the daemon started: {}", s.earned));
+    if let Some(e) = &s.last_error {
+        ui.colored_label(AMBER, format!("Last error: {e}"));
+    }
+    if !channels.is_empty() {
+        ui.add_space(4.0);
+        ui.label(RichText::new("Your channels").strong());
+        egui::ScrollArea::vertical()
+            .id_salt(("channels-status", id))
+            .max_height(LIST_HEIGHT)
+            .show(ui, |ui| {
+                egui::Grid::new(("channels", id))
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for c in channels {
+                            ui.label(c);
+                            if s.live.contains(c) {
+                                ui.colored_label(GREEN, "● live");
+                            } else {
+                                ui.weak("offline");
+                            }
+                            ui.label(
+                                s.balances
+                                    .get(c)
+                                    .map(|b| format!("{b} pts"))
+                                    .unwrap_or_default(),
+                            );
+                            ui.end_row();
+                        }
+                    });
+            });
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        egui::CentralPanel::default().show(ui, |ui| {
+            let daemon_error = lock(&self.daemon).error.clone();
+            ui.horizontal(|ui| {
+                match &daemon_error {
+                    None => ui.colored_label(GREEN, "● daemon running"),
+                    Some(_) => ui.colored_label(RED, "● daemon not running"),
+                };
+                ui.weak(format!("config: {}", self.path.display()));
+            });
+            if daemon_error.is_some() {
+                ui.weak("Start it with: systemctl --user start stream-idled");
+            }
+            if let Some(e) = &self.load_error {
+                ui.colored_label(
+                    RED,
+                    format!("config.toml has an error (saving replaces it): {e}"),
+                );
+            }
+            ui.separator();
+
+            egui::ScrollArea::vertical()
+                .auto_shrink(false)
+                .show(ui, |ui| {
+                    ui.columns(2, |cols| {
+                        self.platform_ui(&mut cols[0], Platform::Twitch);
+                        self.platform_ui(&mut cols[1], Platform::Kick);
+                    });
+                    ui.separator();
+                    let dirty = self.edited_config() != self.saved;
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(dirty, egui::Button::new("Save and apply"))
+                            .clicked()
+                        {
+                            self.save();
+                        }
+                        if dirty {
+                            if ui.button("Discard changes").clicked() {
+                                self.edits =
+                                    [Edit::from(&self.saved.twitch), Edit::from(&self.saved.kick)];
+                            }
+                            ui.colored_label(AMBER, "unsaved changes");
+                        } else if let Some(msg) = &self.save_msg {
+                            match msg {
+                                Ok(m) => ui.colored_label(GREEN, m),
+                                Err(m) => ui.colored_label(RED, m),
+                            };
+                        }
+                    });
+                });
+        });
+    }
+}
