@@ -50,19 +50,26 @@ fn load(account: &str) -> Result<Option<Zeroizing<String>>> {
     match entry(account)?.get_password() {
         Ok(secret) => Ok(Some(Zeroizing::new(secret))),
         Err(keyring::Error::NoEntry) => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("cannot read the {account} token from the keyring")),
+        Err(e) => {
+            Err(e).with_context(|| format!("cannot read the {account} token from the keyring"))
+        }
     }
 }
 
 fn delete(account: &str) -> Result<()> {
     match entry(account)?.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(e) => Err(e).with_context(|| format!("cannot delete the {account} token from the keyring")),
+        Err(e) => {
+            Err(e).with_context(|| format!("cannot delete the {account} token from the keyring"))
+        }
     }
 }
 
 pub fn save_twitch(creds: &TwitchCreds) -> Result<()> {
-    save(TWITCH_ACCOUNT, &Zeroizing::new(serde_json::to_string(creds)?))
+    save(
+        TWITCH_ACCOUNT,
+        &Zeroizing::new(serde_json::to_string(creds)?),
+    )
 }
 
 pub fn load_twitch() -> Result<Option<TwitchCreds>> {

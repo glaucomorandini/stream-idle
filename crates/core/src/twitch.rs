@@ -16,6 +16,7 @@ use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
+use crate::Unauthorized;
 use crate::secrets::TwitchCreds;
 
 /// Client id of the Twitch Android TV app. Device-code login works with it.
@@ -47,6 +48,10 @@ mod op {
     pub const CLAIM_COMMUNITY_POINTS: (&str, &str) = (
         "ClaimCommunityPoints",
         "46aaeebe02c99afdf4fc97c7c0cba964124bf6b0af229395f1f6d1feed05b3d0",
+    );
+    pub const JOIN_RAID: (&str, &str) = (
+        "JoinRaid",
+        "c6a332a86d1087fbbb1a8623aa01bd1313d2386e7c63be60fdb2d1901f01a4ae",
     );
 }
 
@@ -127,7 +132,10 @@ pub async fn finish_device_login(http: &Client, code: DeviceCode) -> Result<Twit
                 .ok_or_else(|| anyhow!("token response has no access_token"))?
                 .to_owned();
             let refresh_token = v["refresh_token"].as_str().map(str::to_owned);
-            return Ok(TwitchCreds { access_token, refresh_token });
+            return Ok(TwitchCreds {
+                access_token,
+                refresh_token,
+            });
         }
         match v["message"].as_str().unwrap_or_default() {
             "authorization_pending" => {}
@@ -151,7 +159,7 @@ pub async fn validate(http: &Client, token: &str) -> Result<Identity> {
         .send()
         .await?;
     if resp.status() == StatusCode::UNAUTHORIZED {
-        bail!("the saved Twitch token is invalid or expired: run `stream-idle twitch-login`");
+        bail!(Unauthorized("Twitch"));
     }
     let v: Value = resp.error_for_status()?.json().await?;
     Ok(Identity {
@@ -179,6 +187,7 @@ fn sensitive(value: &str) -> Result<HeaderValue> {
 
 // ---------- session ----------
 
+#[derive(Clone, Debug)]
 pub struct StreamInfo {
     pub broadcast_id: String,
 }
@@ -233,7 +242,7 @@ impl Twitch {
             .await
             .with_context(|| format!("GQL {name}: request failed"))?;
         if resp.status() == StatusCode::UNAUTHORIZED {
-            bail!("GQL {name}: unauthorized (token revoked or expired?)");
+            return Err(anyhow::Error::new(Unauthorized("Twitch")).context(format!("GQL {name}")));
         }
         let v: Value = resp
             .error_for_status()
@@ -242,23 +251,34 @@ impl Twitch {
             .await
             .with_context(|| format!("GQL {name}: response is not JSON"))?;
         if let Some(errors) = v.get("errors").and_then(Value::as_array) {
-            let msgs: Vec<&str> = errors.iter().filter_map(|e| e["message"].as_str()).collect();
+            let msgs: Vec<&str> = errors
+                .iter()
+                .filter_map(|e| e["message"].as_str())
+                .collect();
             bail!("GQL {name}: {}", msgs.join("; "));
         }
         Ok(v)
     }
 
     pub async fn channel_id(&self, login: &str) -> Result<Option<String>> {
-        let v = self.gql(op::GET_ID_FROM_LOGIN, json!({ "login": login })).await?;
-        Ok(v.pointer("/data/user/id").and_then(Value::as_str).map(str::to_owned))
+        let v = self
+            .gql(op::GET_ID_FROM_LOGIN, json!({ "login": login }))
+            .await?;
+        Ok(v.pointer("/data/user/id")
+            .and_then(Value::as_str)
+            .map(str::to_owned))
     }
 
     /// `None` when the channel is offline.
     pub async fn stream_info(&self, login: &str) -> Result<Option<StreamInfo>> {
-        let v = self.gql(op::STREAM_INFO, json!({ "channel": login })).await?;
+        let v = self
+            .gql(op::STREAM_INFO, json!({ "channel": login }))
+            .await?;
         Ok(v.pointer("/data/user/stream/id")
             .and_then(Value::as_str)
-            .map(|id| StreamInfo { broadcast_id: id.to_owned() }))
+            .map(|id| StreamInfo {
+                broadcast_id: id.to_owned(),
+            }))
     }
 
     pub async fn points(&self, login: &str) -> Result<Points> {
@@ -270,7 +290,10 @@ impl Twitch {
             .ok_or_else(|| anyhow!("no channel-points data for {login}"))?;
         Ok(Points {
             balance: cp["balance"].as_i64().unwrap_or(0),
-            claim_id: cp.pointer("/availableClaim/id").and_then(Value::as_str).map(str::to_owned),
+            claim_id: cp
+                .pointer("/availableClaim/id")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
         })
     }
 
@@ -281,16 +304,29 @@ impl Twitch {
                 json!({ "input": { "channelID": channel_id, "claimID": claim_id } }),
             )
             .await?;
-        if let Some(code) = v.pointer("/data/claimCommunityPoints/error/code").and_then(Value::as_str)
+        if let Some(code) = v
+            .pointer("/data/claimCommunityPoints/error/code")
+            .and_then(Value::as_str)
         {
             bail!("claim refused: {code}");
         }
         Ok(())
     }
 
+    pub async fn join_raid(&self, raid_id: &str) -> Result<()> {
+        self.gql(op::JOIN_RAID, json!({ "input": { "raidID": raid_id } }))
+            .await?;
+        Ok(())
+    }
+
     /// One "minute" of watching: touch the lowest-quality stream, then send
     /// the minute-watched event to the spade endpoint.
-    pub async fn watch_minute(&mut self, login: &str, channel_id: &str, s: &StreamInfo) -> Result<()> {
+    pub async fn watch_minute(
+        &mut self,
+        login: &str,
+        channel_id: &str,
+        s: &StreamInfo,
+    ) -> Result<()> {
         self.touch_lowest_quality(login).await?;
         let spade = self.spade_url(login).await?.to_owned();
         let event = json!([{
@@ -305,7 +341,12 @@ impl Twitch {
             }
         }]);
         let data = BASE64.encode(serde_json::to_vec(&event)?);
-        let resp = self.http.post(&spade).form(&[("data", data)]).send().await?;
+        let resp = self
+            .http
+            .post(&spade)
+            .form(&[("data", data)])
+            .send()
+            .await?;
         if resp.status() != StatusCode::NO_CONTENT {
             bail!("minute-watched rejected: HTTP {}", resp.status());
         }
@@ -328,21 +369,40 @@ impl Twitch {
         let (Some(sig), Some(value)) = (tok["signature"].as_str(), tok["value"].as_str()) else {
             bail!("playback token for {login} has no signature/value");
         };
+        // These URLs carry playback tokens: keep them out of error messages and logs.
         let master = self
             .http
-            .get(format!("https://usher.ttvnw.net/api/channel/hls/{login}.m3u8"))
+            .get(format!(
+                "https://usher.ttvnw.net/api/channel/hls/{login}.m3u8"
+            ))
             .query(&[("sig", sig), ("token", value)])
             .send()
-            .await?
-            .error_for_status()
-            .context("usher refused the master playlist")?
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(reqwest::Error::without_url)
+            .context("master playlist")?
             .text()
             .await?;
         // Twitch lists variants from best to worst: the last one is the lowest.
         let variant = last_uri(&master).ok_or_else(|| anyhow!("empty master playlist"))?;
-        let media = self.http.get(variant).send().await?.error_for_status()?.text().await?;
+        let media = self
+            .http
+            .get(variant)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(reqwest::Error::without_url)
+            .context("media playlist")?
+            .text()
+            .await?;
         let segment = last_uri(&media).ok_or_else(|| anyhow!("empty media playlist"))?;
-        self.http.head(segment).send().await?.error_for_status()?;
+        self.http
+            .head(segment)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(reqwest::Error::without_url)
+            .context("stream segment")?;
         Ok(())
     }
 
@@ -356,10 +416,13 @@ impl Twitch {
                 .await?
                 .text()
                 .await?;
-            let settings = ["https://static.twitchcdn.net/config/settings.", "https://assets.twitch.tv/config/settings."]
-                .iter()
-                .find_map(|p| between_incl(&page, p, ".js"))
-                .ok_or_else(|| anyhow!("settings script not found on the channel page"))?;
+            let settings = [
+                "https://static.twitchcdn.net/config/settings.",
+                "https://assets.twitch.tv/config/settings.",
+            ]
+            .iter()
+            .find_map(|p| between_incl(&page, p, ".js"))
+            .ok_or_else(|| anyhow!("settings script not found on the channel page"))?;
             let js = self.http.get(settings).send().await?.text().await?;
             let spade = between(&js, "\"spade_url\":\"", "\"")
                 .ok_or_else(|| anyhow!("spade_url not found in the settings script"))?;
@@ -370,7 +433,14 @@ impl Twitch {
 }
 
 async fn fetch_client_version(http: &Client) -> Option<String> {
-    let page = http.get("https://www.twitch.tv").send().await.ok()?.text().await.ok()?;
+    let page = http
+        .get("https://www.twitch.tv")
+        .send()
+        .await
+        .ok()?
+        .text()
+        .await
+        .ok()?;
     let id = between(&page, "window.__twilightBuildID=\"", "\"")?;
     (id.len() == 36 && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-')).then(|| id.to_owned())
 }
@@ -410,7 +480,10 @@ mod tests {
     #[test]
     fn between_helpers() {
         let s = r#"x "spade_url":"https://spade.example/a" y"#;
-        assert_eq!(between(s, "\"spade_url\":\"", "\""), Some("https://spade.example/a"));
+        assert_eq!(
+            between(s, "\"spade_url\":\"", "\""),
+            Some("https://spade.example/a")
+        );
         let p = r#"<script src="https://assets.twitch.tv/config/settings.abc123.js"></script>"#;
         assert_eq!(
             between_incl(p, "https://assets.twitch.tv/config/settings.", ".js"),

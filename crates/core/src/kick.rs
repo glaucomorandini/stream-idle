@@ -13,10 +13,9 @@
 //!
 //! Kick's firewall rejects reqwest over HTTP/1.1, so the client must speak HTTP/2.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
+use crate::Unauthorized;
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::header::{self, AUTHORIZATION, HeaderMap, HeaderValue};
@@ -40,12 +39,14 @@ const PING_EVERY: Duration = Duration::from_secs(30);
 /// The server answers each ping and sends nothing else: two missed rounds mean a dead socket.
 const SILENCE_LIMIT: Duration = Duration::from_secs(75);
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Live {
     pub channel_id: u64,
     pub livestream_id: u64,
     pub vod_id: String,
 }
 
+#[derive(Clone, Debug)]
 pub struct ChannelInfo {
     pub live: Option<Live>,
 }
@@ -60,10 +61,16 @@ impl Kick {
     pub fn new(session_token: &str) -> Result<Self> {
         let mut headers = HeaderMap::new();
         headers.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
-        headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
+        headers.insert(
+            header::ACCEPT_LANGUAGE,
+            HeaderValue::from_static("en-US,en;q=0.9"),
+        );
         headers.insert("x-app-platform", HeaderValue::from_static("web"));
         headers.insert(header::ORIGIN, HeaderValue::from_static(MAIN));
-        headers.insert(header::REFERER, HeaderValue::from_static("https://kick.com/"));
+        headers.insert(
+            header::REFERER,
+            HeaderValue::from_static("https://kick.com/"),
+        );
         let http = Client::builder()
             .user_agent(USER_AGENT)
             .default_headers(headers)
@@ -86,9 +93,13 @@ impl Kick {
             .await
             .with_context(|| format!("GET {url}"))?;
         match resp.status() {
-            s if s.is_success() => Ok(Some(resp.json().await.with_context(|| format!("GET {url}: not JSON"))?)),
+            s if s.is_success() => Ok(Some(
+                resp.json()
+                    .await
+                    .with_context(|| format!("GET {url}: not JSON"))?,
+            )),
             StatusCode::NOT_FOUND => Ok(None),
-            StatusCode::UNAUTHORIZED => bail!("Kick says the session is invalid: run `stream-idle kick-login`"),
+            StatusCode::UNAUTHORIZED => bail!(Unauthorized("Kick")),
             StatusCode::FORBIDDEN => {
                 let body = resp.text().await.unwrap_or_default();
                 if body.contains("cf-") || body.contains("security policy") {
@@ -103,7 +114,10 @@ impl Kick {
     /// The logged-in username, or `None` when Kick does not accept the token.
     /// Kick answers an invalid token with `200 {}`, not 401.
     pub async fn me(&self) -> Result<Option<String>> {
-        let v = self.get(&format!("{MAIN}/api/v1/user")).await?.unwrap_or(Value::Null);
+        let v = self
+            .get(&format!("{MAIN}/api/v1/user"))
+            .await?
+            .unwrap_or(Value::Null);
         Ok(match (v["id"].as_u64(), v["username"].as_str()) {
             (Some(_), Some(name)) => Some(name.to_owned()),
             _ => None,
@@ -112,10 +126,15 @@ impl Kick {
 
     /// `None` when the channel does not exist.
     pub async fn channel(&self, slug: &str) -> Result<Option<ChannelInfo>> {
-        let Some(v) = self.get(&format!("{MAIN}/api/v2/channels/{slug}/info")).await? else {
+        let Some(v) = self
+            .get(&format!("{MAIN}/api/v2/channels/{slug}/info"))
+            .await?
+        else {
             return Ok(None);
         };
-        let channel_id = v["id"].as_u64().ok_or_else(|| anyhow!("{slug}: channel info has no id"))?;
+        let channel_id = v["id"]
+            .as_u64()
+            .ok_or_else(|| anyhow!("{slug}: channel info has no id"))?;
         let ls = &v["livestream"];
         let live = match (ls["id"].as_u64(), ls["is_live"].as_bool()) {
             (Some(livestream_id), Some(true)) => Some(Live {
@@ -144,7 +163,10 @@ impl Kick {
         let Ok(Some(v)) = self.get(&url).await else {
             return (true, DEFAULT_WATCH_INTERVAL);
         };
-        let enabled = v.pointer("/data/channel_points_enabled").and_then(Value::as_bool).unwrap_or(true);
+        let enabled = v
+            .pointer("/data/channel_points_enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         let interval = v
             .pointer("/data/web_watch_event_interval_seconds")
             .and_then(Value::as_u64)
@@ -163,9 +185,13 @@ impl Kick {
             .await
             .context("viewer token request failed")?;
         if resp.status() == StatusCode::UNAUTHORIZED {
-            bail!("Kick refused the viewer token: run `stream-idle kick-login`");
+            bail!(Unauthorized("Kick"));
         }
-        let v: Value = resp.error_for_status().context("viewer token")?.json().await?;
+        let v: Value = resp
+            .error_for_status()
+            .context("viewer token")?
+            .json()
+            .await?;
         let token = v
             .pointer("/data/token")
             .and_then(Value::as_str)
@@ -174,8 +200,8 @@ impl Kick {
     }
 
     /// Keeps a viewer socket open for one live stream and reports watch time
-    /// until the socket fails. `events` counts the watch events sent.
-    pub async fn watch(&self, live: &Live, interval: Duration, events: &Arc<AtomicU32>) -> Result<()> {
+    /// until the socket fails.
+    pub async fn watch(&self, live: &Live, interval: Duration) -> Result<()> {
         let token = self.viewer_token().await?;
         let mut req = format!("{VIEWER_WS_URL}?token={}", token.as_str())
             .into_client_request()
@@ -183,11 +209,17 @@ impl Kick {
         let h = req.headers_mut();
         h.insert(header::ORIGIN, HeaderValue::from_static(MAIN));
         h.insert(header::USER_AGENT, HeaderValue::from_static(USER_AGENT));
-        h.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
-        let (mut ws, _) = tokio::time::timeout(Duration::from_secs(15), tokio_tungstenite::connect_async(req))
-            .await
-            .context("viewer socket connect timed out")?
-            .context("viewer socket connect failed")?;
+        h.insert(
+            header::ACCEPT_LANGUAGE,
+            HeaderValue::from_static("en-US,en;q=0.9"),
+        );
+        let (mut ws, _) = tokio::time::timeout(
+            Duration::from_secs(15),
+            tokio_tungstenite::connect_async(req),
+        )
+        .await
+        .context("viewer socket connect timed out")?
+        .context("viewer socket connect failed")?;
 
         let watch = text(json!({"type": "user_event", "data": {"message": {
             "name": "tracking.user.watch.livestream",
@@ -201,12 +233,14 @@ impl Kick {
 
         // Mirror the player: watch event on start, then the handshake.
         ws.send(watch.clone()).await?;
-        events.fetch_add(1, Ordering::Relaxed);
         ws.send(handshake.clone()).await?;
 
         let start = Instant::now();
-        let (mut next_watch, mut next_handshake, mut next_ping) =
-            (start + interval, start + HANDSHAKE_EVERY, start + PING_EVERY);
+        let (mut next_watch, mut next_handshake, mut next_ping) = (
+            start + interval,
+            start + HANDSHAKE_EVERY,
+            start + PING_EVERY,
+        );
         let mut last_rx = start;
         let mut heard = false;
         let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -229,7 +263,6 @@ impl Kick {
                     if now >= next_handshake { ws.send(handshake.clone()).await?; next_handshake = now + HANDSHAKE_EVERY; }
                     if now >= next_watch {
                         ws.send(watch.clone()).await?;
-                        events.fetch_add(1, Ordering::Relaxed);
                         next_watch = now + interval;
                     }
                 }

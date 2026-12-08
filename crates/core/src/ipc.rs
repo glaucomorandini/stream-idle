@@ -1,0 +1,117 @@
+//! Daemon control socket: one JSON request line, one JSON response line, over
+//! `$XDG_RUNTIME_DIR/stream-idle/daemon.sock` (directory 0700, socket 0600, owner only).
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::config::Mode;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "kebab-case")]
+pub enum Request {
+    Status,
+    /// Re-read config.toml.
+    Reload,
+    /// A login changed in the keyring: reload the tokens.
+    CredentialsChanged,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Response {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<Status>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Status {
+    pub twitch: PlatformStatus,
+    pub kick: PlatformStatus,
+    /// Set while config.toml is broken (the daemon then farms nothing).
+    pub config_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PlatformStatus {
+    pub enabled: bool,
+    /// Logged-in account name.
+    pub account: Option<String>,
+    /// "starting", "disabled", "not logged in", "login expired", "farming", "error".
+    pub state: String,
+    pub mode: Mode,
+    pub slots: Vec<SlotStatus>,
+    /// Channels from the list that are live now.
+    pub live: Vec<String>,
+    /// Last known balance per channel.
+    pub balances: BTreeMap<String, i64>,
+    /// Points earned since the daemon started (spending is not subtracted).
+    pub earned: i64,
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SlotStatus {
+    pub channel: Option<String>,
+    /// The slot holds its manual pick (false = auto or manual fallback).
+    pub manual: bool,
+}
+
+pub fn socket_path() -> Result<PathBuf> {
+    match std::env::var_os("XDG_RUNTIME_DIR") {
+        Some(dir) if !dir.is_empty() => Ok(PathBuf::from(dir).join("stream-idle").join("daemon.sock")),
+        _ => bail!("XDG_RUNTIME_DIR is not set"),
+    }
+}
+
+/// Sends one request to the running daemon (blocking; for CLI and GUI use).
+pub fn send(req: &Request) -> Result<Response> {
+    let path = socket_path()?;
+    let mut stream = UnixStream::connect(&path).with_context(|| {
+        format!(
+            "the daemon is not running (no socket at {})",
+            path.display()
+        )
+    })?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+    let mut line = serde_json::to_string(req)?;
+    line.push('\n');
+    stream.write_all(line.as_bytes())?;
+    let mut reply = String::new();
+    BufReader::new(stream)
+        .read_line(&mut reply)
+        .context("no reply from the daemon")?;
+    let resp: Response = serde_json::from_str(&reply).context("bad reply from the daemon")?;
+    if !resp.ok {
+        return Err(anyhow!(
+            resp.error
+                .unwrap_or_else(|| "the daemon refused the request".into())
+        ));
+    }
+    Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_use_kebab_case_tags() {
+        assert_eq!(
+            serde_json::to_string(&Request::Status).unwrap(),
+            r#"{"cmd":"status"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<Request>(r#"{"cmd":"credentials-changed"}"#).unwrap(),
+            Request::CredentialsChanged
+        );
+    }
+}
