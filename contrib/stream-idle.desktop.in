@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=stream-idle
+GenericName=Channel points farmer
+Comment=Farm Twitch and Kick channel points without playing video
+Exec=@BIN@/stream-idle
+Icon=video-display
+Terminal=false
+Categories=Network;
+Keywords=twitch;kick;points;stream;
+StartupWMClass=stream-idle
