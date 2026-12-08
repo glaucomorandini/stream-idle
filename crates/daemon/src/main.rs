@@ -148,6 +148,9 @@ fn print_platform(name: &str, p: &PlatformStatus) {
     if !p.live.is_empty() {
         println!("  live from your list: {}", p.live.join(", "));
     }
+    if !p.not_followed.is_empty() {
+        println!("  not followed: {}", p.not_followed.join(", "));
+    }
     println!("  earned since the daemon started: {}", p.earned);
     if let Some(e) = &p.last_error {
         println!("  last error: {e}");

@@ -21,6 +21,8 @@ use crate::shared::Shared;
 const TICK: Duration = Duration::from_secs(60);
 /// How often channels outside the slots are checked for live state and balance.
 const FULL_REFRESH: Duration = Duration::from_secs(180);
+/// How long a "followed" answer is trusted.
+const FOLLOW_TTL: Duration = Duration::from_secs(3600);
 /// How long a channel's points settings are trusted.
 const SETTINGS_TTL: Duration = Duration::from_secs(3600);
 
@@ -58,6 +60,8 @@ struct Farm {
     last_full: Option<Instant>,
     rng: Rng,
     warned: HashMap<String, String>,
+    /// slug -> (followed, when checked). Kick pays points only to followers.
+    follows: HashMap<String, (bool, Instant)>,
 }
 
 pub async fn run(
@@ -82,6 +86,7 @@ pub async fn run(
         last_full: None,
         rng: Rng::from_entropy(),
         warned: HashMap::new(),
+        follows: HashMap::new(),
     };
     loop {
         let cfg = cfg_rx.borrow_and_update().kick.clone();
@@ -217,14 +222,20 @@ impl Farm {
             if full || self.slots.iter().flatten().any(|c| c == slug) {
                 self.check_points(s, slug).await?;
             }
+            if full {
+                self.check_follow(s, slug).await?;
+            }
         }
         if full {
             self.live.retain(|slug, _| candidates.contains(slug));
             self.last_full = Some(Instant::now());
         }
 
+        // Unfollowed channels earn nothing on Kick: leave them out (unknown = try).
         let eligible = |c: &str| {
-            self.live.contains_key(c) && self.settings.get(c).is_none_or(|x| x.points_enabled)
+            self.live.contains_key(c)
+                && self.settings.get(c).is_none_or(|x| x.points_enabled)
+                && self.follows.get(c).is_none_or(|(followed, _)| *followed)
         };
         let new = scheduler::assign(cfg, eligible, &self.slots, &mut self.rng);
         for (i, ch) in new.iter().enumerate() {
@@ -291,6 +302,32 @@ impl Farm {
                 },
             );
         }
+    }
+
+    /// Re-checks unfollowed channels every full refresh (the user may follow
+    /// them from the window), followed ones hourly.
+    async fn check_follow(&mut self, s: &Session, slug: &str) -> Result<()> {
+        if let Some((true, at)) = self.follows.get(slug)
+            && at.elapsed() < FOLLOW_TTL
+        {
+            return Ok(());
+        }
+        match s.kick.is_following(slug).await {
+            Ok(Some(followed)) => {
+                let was = self
+                    .follows
+                    .insert(slug.to_owned(), (followed, Instant::now()));
+                if !followed && was.is_none_or(|(f, _)| f) {
+                    println!(
+                        "kick: {slug} is not followed: it earns no points until you follow it"
+                    );
+                }
+            }
+            Ok(None) => {}
+            Err(e) if is_unauthorized(&e) => return Err(e),
+            Err(e) => self.warn(slug, &e.context("follow check")),
+        }
+        Ok(())
     }
 
     async fn check_points(&mut self, s: &Session, slug: &str) -> Result<()> {
@@ -361,6 +398,11 @@ impl Farm {
                 .collect(),
             earned: self.earned,
             last_error: self.last_error.clone(),
+            not_followed: candidates
+                .iter()
+                .filter(|c| matches!(self.follows.get(*c), Some((false, _))))
+                .cloned()
+                .collect(),
         });
     }
 }

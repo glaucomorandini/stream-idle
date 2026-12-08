@@ -124,6 +124,7 @@ mod tests {
             mode,
             slots,
             manual: manual.iter().map(|s| s.to_string()).collect(),
+            auto_follow: false,
         }
     }
 

@@ -47,6 +47,10 @@ struct Farm {
     joined_raids: HashSet<String>,
     /// Last error printed per channel, so repeats are not logged every minute.
     warned: HashMap<String, String>,
+    /// login -> followed, known only while auto follow is on.
+    follows: HashMap<String, bool>,
+    /// Channels whose follow failed, and when to try again.
+    follow_retry: HashMap<String, Instant>,
 }
 
 pub async fn run(
@@ -75,6 +79,8 @@ pub async fn run(
         raid_topics: topics_tx,
         joined_raids: HashSet::new(),
         warned: HashMap::new(),
+        follows: HashMap::new(),
+        follow_retry: HashMap::new(),
     };
     loop {
         let cfg = cfg_rx.borrow_and_update().twitch.clone();
@@ -190,6 +196,16 @@ impl Farm {
         if full {
             self.live.retain(|login, _| candidates.contains(login));
             self.last_full = Some(Instant::now());
+            if cfg.auto_follow {
+                match s.tw.follow_status(&candidates).await {
+                    Ok(follows) => self.follows = follows,
+                    Err(e) if is_unauthorized(&e) => return Err(e),
+                    Err(e) => self.warn("follow check", &e),
+                }
+            }
+        }
+        if !cfg.auto_follow {
+            self.follows.clear();
         }
 
         let new = scheduler::assign(
@@ -244,6 +260,41 @@ impl Farm {
             }
             if !full {
                 self.check_points(s, &login, &id).await?;
+            }
+        }
+        if cfg.auto_follow {
+            self.follow_one(s, &candidates).await?;
+        }
+        Ok(())
+    }
+
+    /// Follows at most one listed channel per round (one per minute), watched
+    /// channels first. A failed follow is retried an hour later.
+    async fn follow_one(&mut self, s: &Session, candidates: &[String]) -> Result<()> {
+        let now = Instant::now();
+        let watched = self.slots.iter().flatten();
+        let next = watched
+            .chain(candidates.iter())
+            .find(|l| {
+                self.follows.get(*l) == Some(&false)
+                    && self.follow_retry.get(*l).is_none_or(|t| now >= *t)
+            })
+            .cloned();
+        let Some(login) = next else { return Ok(()) };
+        let Some(Some(id)) = self.ids.get(&login).cloned() else {
+            return Ok(());
+        };
+        match s.tw.follow(&id).await {
+            Ok(()) => {
+                println!("twitch: followed {login} (auto follow, notifications off)");
+                self.follows.insert(login.clone(), true);
+                self.log_row(&login, "follow", None, None);
+            }
+            Err(e) if is_unauthorized(&e) => return Err(e),
+            Err(e) => {
+                self.follow_retry
+                    .insert(login.clone(), now + Duration::from_secs(3600));
+                self.warn(&login, &e.context("auto follow"));
             }
         }
         Ok(())
@@ -381,6 +432,11 @@ impl Farm {
                 .collect(),
             earned: self.earned,
             last_error: self.last_error.clone(),
+            not_followed: candidates
+                .iter()
+                .filter(|c| self.follows.get(*c) == Some(&false))
+                .cloned()
+                .collect(),
         });
     }
 }

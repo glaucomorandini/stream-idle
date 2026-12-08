@@ -55,6 +55,9 @@ pub struct PlatformStatus {
     /// Points earned since the daemon started (spending is not subtracted).
     pub earned: i64,
     pub last_error: Option<String>,
+    /// Listed channels the account does not follow (Kick pays only followers).
+    #[serde(default)]
+    pub not_followed: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

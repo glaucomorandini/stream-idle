@@ -32,6 +32,9 @@ pub struct PlatformConfig {
     pub slots: usize,
     /// Manual mode: slot N watches `manual[N]` whenever it is live.
     pub manual: Vec<String>,
+    /// Follow the listed channels not followed yet (Twitch only: Kick blocks
+    /// automated follows).
+    pub auto_follow: bool,
 }
 
 impl Default for PlatformConfig {
@@ -42,6 +45,7 @@ impl Default for PlatformConfig {
             mode: Mode::Auto,
             slots: PAYING_SLOTS,
             manual: Vec::new(),
+            auto_follow: false,
         }
     }
 }
@@ -58,6 +62,10 @@ pub const TEMPLATE: &str = r#"# stream-idle configuration. No secrets here: logi
 #
 # Twitch and Kick pay points on only 2 channels at once per account, and a
 # browser tab watching on the same account takes one of those 2.
+#
+# auto_follow (Twitch only): follow the listed channels you do not follow yet,
+# one per minute, with go-live notifications off; it never unfollows. Kick
+# blocks automated follows: the window shows a Follow button there instead.
 
 [twitch]
 enabled = true
@@ -70,6 +78,7 @@ channels = []
 mode = "auto"
 slots = 2
 manual = []
+auto_follow = false
 
 [kick]
 enabled = true
@@ -77,6 +86,7 @@ channels = []
 mode = "auto"
 slots = 2
 manual = []
+auto_follow = false
 "#;
 
 impl Config {
@@ -230,11 +240,12 @@ impl PlatformConfig {
             Mode::Manual => "manual",
         };
         format!(
-            "[{name}]\nenabled = {}\nchannels = {}\nmode = \"{mode}\"\nslots = {}\nmanual = {}\n",
+            "[{name}]\nenabled = {}\nchannels = {}\nmode = \"{mode}\"\nslots = {}\nmanual = {}\nauto_follow = {}\n",
             self.enabled,
             list(&self.channels),
             self.slots,
-            list(&self.manual)
+            list(&self.manual),
+            self.auto_follow
         )
     }
 }
@@ -311,6 +322,7 @@ mod tests {
         cfg.twitch.manual = vec!["kennzy".into()];
         cfg.kick.enabled = false;
         cfg.kick.slots = 3;
+        cfg.twitch.auto_follow = true;
         assert_eq!(Config::parse(&cfg.to_toml()).unwrap(), cfg);
         assert!(cfg.to_toml().starts_with("# stream-idle configuration"));
     }

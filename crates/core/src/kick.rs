@@ -147,6 +147,15 @@ impl Kick {
         Ok(Some(ChannelInfo { live }))
     }
 
+    /// Whether the account follows the channel; `None` when Kick does not say.
+    /// (Following is read here only: Kick's bot protection blocks automated follows.)
+    pub async fn is_following(&self, slug: &str) -> Result<Option<bool>> {
+        let v = self
+            .get(&format!("{MAIN}/api/v2/channels/{slug}/me"))
+            .await?;
+        Ok(v.and_then(|v| v["is_following"].as_bool()))
+    }
+
     pub async fn points(&self, slug: &str) -> Result<i64> {
         let v = self
             .get(&format!("{MAIN}/api/v2/channels/{slug}/points"))

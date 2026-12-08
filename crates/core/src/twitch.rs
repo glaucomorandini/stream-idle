@@ -7,6 +7,7 @@
 //! from the open-source Twitch-Channel-Points-Miner-v2. Twitch can change any
 //! of them without notice.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -229,6 +230,17 @@ impl Twitch {
             "variables": variables,
             "extensions": { "persistedQuery": { "version": 1, "sha256Hash": hash } },
         });
+        self.post_gql(name, &body).await
+    }
+
+    /// A full GraphQL document instead of a persisted-query hash. Twitch
+    /// accepts these with this client id; used where no stable hash is known.
+    async fn gql_raw(&self, name: &str, query: &str, variables: Value) -> Result<Value> {
+        self.post_gql(name, &json!({ "query": query, "variables": variables }))
+            .await
+    }
+
+    async fn post_gql(&self, name: &str, body: &Value) -> Result<Value> {
         let resp = self
             .http
             .post(GQL_URL)
@@ -237,7 +249,7 @@ impl Twitch {
             .header("Client-Session-Id", &self.session_id)
             .header("Client-Version", &self.client_version)
             .header("X-Device-Id", &self.device_id)
-            .json(&body)
+            .json(body)
             .send()
             .await
             .with_context(|| format!("GQL {name}: request failed"))?;
@@ -309,6 +321,53 @@ impl Twitch {
             .and_then(Value::as_str)
         {
             bail!("claim refused: {code}");
+        }
+        Ok(())
+    }
+
+    /// Which of `logins` the account follows (missing = no such channel).
+    pub async fn follow_status(&self, logins: &[String]) -> Result<HashMap<String, bool>> {
+        const QUERY: &str = "query FollowStatus($logins: [String!]) { users(logins: $logins) { login self { follower { followedAt } } } }";
+        let mut out = HashMap::new();
+        for chunk in logins.chunks(50) {
+            let v = self
+                .gql_raw("FollowStatus", QUERY, json!({ "logins": chunk }))
+                .await?;
+            for u in v
+                .pointer("/data/users")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(login) = u["login"].as_str() {
+                    let following = !u.pointer("/self/follower").is_none_or(Value::is_null);
+                    out.insert(login.to_lowercase(), following);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Follows a channel with go-live notifications off.
+    pub async fn follow(&self, channel_id: &str) -> Result<()> {
+        const MUTATION: &str = "mutation FollowUser($input: FollowUserInput!) { followUser(input: $input) { follow { disableNotifications } error { code } } }";
+        let v = self
+            .gql_raw(
+                "FollowUser",
+                MUTATION,
+                json!({ "input": { "targetID": channel_id, "disableNotifications": true } }),
+            )
+            .await?;
+        if let Some(code) = v
+            .pointer("/data/followUser/error/code")
+            .and_then(Value::as_str)
+        {
+            bail!("follow refused: {code}");
+        }
+        if v.pointer("/data/followUser/follow")
+            .is_none_or(Value::is_null)
+        {
+            bail!("follow not confirmed by Twitch");
         }
         Ok(())
     }

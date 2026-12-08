@@ -54,6 +54,13 @@ impl Platform {
     fn idx(self) -> usize {
         self as usize
     }
+
+    fn channel_url(self, channel: &str) -> String {
+        match self {
+            Platform::Twitch => format!("https://www.twitch.tv/{channel}"),
+            Platform::Kick => format!("https://kick.com/{channel}"),
+        }
+    }
 }
 
 /// Editable copy of one platform's config.
@@ -66,6 +73,7 @@ struct Edit {
     slots: usize,
     /// One entry per slot; "" = no pick.
     manual: Vec<String>,
+    auto_follow: bool,
 }
 
 impl Edit {
@@ -76,6 +84,7 @@ impl Edit {
             mode: p.mode,
             slots: p.slots,
             manual: p.manual.clone(),
+            auto_follow: p.auto_follow,
         }
     }
 
@@ -102,6 +111,7 @@ impl Edit {
             mode: self.mode,
             slots: self.slots,
             manual,
+            auto_follow: self.auto_follow,
         }
     }
 }
@@ -192,6 +202,18 @@ impl App {
 
         let edit = &mut self.edits[p.idx()];
         ui.checkbox(&mut edit.enabled, format!("Farm {} points", p.name()));
+        match p {
+            Platform::Twitch => {
+                ui.checkbox(&mut edit.auto_follow, "Auto follow")
+                    .on_hover_text(
+                        "Follow the channels in this list that you don't follow yet, one per \
+                     minute, with go-live notifications off. It never unfollows.",
+                    );
+            }
+            Platform::Kick => {
+                ui.weak("Kick pays points only on channels you follow, and blocks automated follows: use the Follow buttons below.");
+            }
+        }
         ui.label("Channels, one per line (names or links):");
         // Long lists scroll inside the box instead of growing past the screen.
         egui::ScrollArea::vertical()
@@ -243,12 +265,7 @@ impl App {
             ui.weak("A slot runs as auto while its pick is offline, and switches back when it goes live.");
         }
         ui.separator();
-        status_ui(
-            ui,
-            p.name(),
-            status.as_ref(),
-            &self.edits[p.idx()].channel_list(),
-        );
+        status_ui(ui, p, status.as_ref(), &self.edits[p.idx()].channel_list());
     }
 
     fn account_ui(&mut self, ui: &mut egui::Ui, p: Platform, status: Option<&PlatformStatus>) {
@@ -366,7 +383,8 @@ impl App {
     }
 }
 
-fn status_ui(ui: &mut egui::Ui, id: &str, status: Option<&PlatformStatus>, channels: &[String]) {
+fn status_ui(ui: &mut egui::Ui, p: Platform, status: Option<&PlatformStatus>, channels: &[String]) {
+    let id = p.name();
     let Some(s) = status else {
         return;
     };
@@ -412,6 +430,20 @@ fn status_ui(ui: &mut egui::Ui, id: &str, status: Option<&PlatformStatus>, chann
                                     .map(|b| format!("{b} pts"))
                                     .unwrap_or_default(),
                             );
+                            if s.not_followed.contains(c) {
+                                ui.horizontal(|ui| {
+                                    ui.colored_label(AMBER, "not followed");
+                                    if ui
+                                        .small_button("Follow")
+                                        .on_hover_text("Opens the channel in your browser: click Follow there.")
+                                        .clicked()
+                                    {
+                                        work::open_url(&p.channel_url(c));
+                                    }
+                                });
+                            } else {
+                                ui.label("");
+                            }
                             ui.end_row();
                         }
                     });
