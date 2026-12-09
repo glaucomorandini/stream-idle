@@ -55,6 +55,9 @@ pub struct PlatformStatus {
     /// Points earned since the daemon started (spending is not subtracted).
     pub earned: i64,
     pub last_error: Option<String>,
+    /// Seconds since `last_error` happened.
+    #[serde(default)]
+    pub last_error_age_secs: Option<u64>,
     /// Listed channels the account does not follow (Kick pays only followers).
     #[serde(default)]
     pub not_followed: Vec<String>,
@@ -65,6 +68,15 @@ pub struct SlotStatus {
     pub channel: Option<String>,
     /// The slot holds its manual pick (false = auto or manual fallback).
     pub manual: bool,
+}
+
+/// "just now", "5 min ago", "2 h ago".
+pub fn ago(secs: u64) -> String {
+    match secs {
+        0..60 => "just now".into(),
+        60..3600 => format!("{} min ago", secs / 60),
+        _ => format!("{} h ago", secs / 3600),
+    }
 }
 
 pub fn socket_path() -> Result<PathBuf> {

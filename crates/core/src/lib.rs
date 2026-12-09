@@ -29,6 +29,26 @@ pub fn is_unauthorized(e: &anyhow::Error) -> bool {
     e.chain().any(|c| c.is::<Unauthorized>())
 }
 
+/// The platform answered 429 Too Many Requests. Find it with [`rate_limited`].
+#[derive(Debug)]
+pub struct RateLimited {
+    pub platform: &'static str,
+    /// The server's `Retry-After`, when it sent one.
+    pub retry_after: Option<std::time::Duration>,
+}
+
+impl fmt::Display for RateLimited {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} rate-limited the requests (HTTP 429)", self.platform)
+    }
+}
+
+impl std::error::Error for RateLimited {}
+
+pub fn rate_limited(e: &anyhow::Error) -> Option<&RateLimited> {
+    e.chain().find_map(|c| c.downcast_ref::<RateLimited>())
+}
+
 /// One TLS backend (rustls + aws-lc-rs, with post-quantum key exchange) for
 /// HTTP and websockets. Call once at startup, before any client is built.
 pub fn init_tls() {

@@ -16,6 +16,7 @@ use stream_idle_core::{is_unauthorized, secrets};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
+use crate::errors::LastError;
 use crate::shared::Shared;
 
 const TICK: Duration = Duration::from_secs(60);
@@ -34,7 +35,7 @@ struct Farm {
     /// The saved login was rejected: wait for a new one instead of retrying.
     blocked: bool,
     state: &'static str,
-    last_error: Option<String>,
+    errors: LastError,
     /// login -> channel id; `None` for channels that do not exist.
     ids: HashMap<String, Option<String>>,
     live: HashMap<String, StreamInfo>,
@@ -68,7 +69,7 @@ pub async fn run(
         session: None,
         blocked: false,
         state: "starting",
-        last_error: None,
+        errors: LastError::default(),
         ids: HashMap::new(),
         live: HashMap::new(),
         balances: BTreeMap::new(),
@@ -162,12 +163,13 @@ impl Farm {
             eprintln!("twitch: {e:#}");
             self.state = "error";
         }
-        self.last_error = Some(format!("{e:#}"));
+        self.errors.set(format!("{e:#}"));
     }
 
     async fn farm(&mut self, s: &mut Session, cfg: &PlatformConfig) -> Result<()> {
         let candidates = scheduler::candidates(cfg);
         let full = self.last_full.is_none_or(|t| t.elapsed() >= FULL_REFRESH);
+        self.errors.begin_round(full);
         let to_check: Vec<String> = if full {
             candidates.clone()
         } else {
@@ -265,6 +267,7 @@ impl Farm {
         if cfg.auto_follow {
             self.follow_one(s, &candidates).await?;
         }
+        self.errors.end_round(full);
         Ok(())
     }
 
@@ -394,7 +397,7 @@ impl Farm {
             eprintln!("twitch: {login}: {msg}");
             self.warned.insert(login.to_owned(), msg.clone());
         }
-        self.last_error = Some(format!("{login}: {msg}"));
+        self.errors.set(format!("{login}: {msg}"));
     }
 
     fn log_row(&self, login: &str, event: &str, balance: Option<i64>, delta: Option<i64>) {
@@ -431,7 +434,8 @@ impl Farm {
                 .map(|(c, b)| (c.clone(), *b))
                 .collect(),
             earned: self.earned,
-            last_error: self.last_error.clone(),
+            last_error: self.errors.message(),
+            last_error_age_secs: self.errors.age_secs(),
             not_followed: candidates
                 .iter()
                 .filter(|c| self.follows.get(*c) == Some(&false))

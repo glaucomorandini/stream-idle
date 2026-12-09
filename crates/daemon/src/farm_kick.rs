@@ -11,11 +11,12 @@ use stream_idle_core::ipc::{PlatformStatus, SlotStatus};
 use stream_idle_core::kick::{Kick, Live};
 use stream_idle_core::scheduler::{self, Rng};
 use stream_idle_core::stats::PointsLog;
-use stream_idle_core::{Unauthorized, is_unauthorized, secrets};
+use stream_idle_core::{Unauthorized, is_unauthorized, rate_limited, secrets};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use crate::errors::LastError;
 use crate::shared::Shared;
 
 const TICK: Duration = Duration::from_secs(60);
@@ -23,6 +24,10 @@ const TICK: Duration = Duration::from_secs(60);
 const FULL_REFRESH: Duration = Duration::from_secs(180);
 /// How long a "followed" answer is trusted.
 const FOLLOW_TTL: Duration = Duration::from_secs(3600);
+/// Gap between channels in a full round: Kick rate-limits bursts (HTTP 429).
+const PACE: Duration = Duration::from_secs(1);
+/// Pause after a 429 when Kick sends no Retry-After (clamped to 30 s..15 min).
+const RATE_LIMIT_PAUSE: Duration = Duration::from_secs(120);
 /// How long a channel's points settings are trusted.
 const SETTINGS_TTL: Duration = Duration::from_secs(3600);
 
@@ -48,7 +53,9 @@ struct Farm {
     session: Option<Session>,
     blocked: bool,
     state: &'static str,
-    last_error: Option<String>,
+    errors: LastError,
+    /// Kick rate-limited us: no checks until then (the viewer sockets keep running).
+    paused_until: Option<Instant>,
     /// Channels Kick does not know.
     missing: Vec<String>,
     live: HashMap<String, Live>,
@@ -75,7 +82,8 @@ pub async fn run(
         session: None,
         blocked: false,
         state: "starting",
-        last_error: None,
+        errors: LastError::default(),
+        paused_until: None,
         missing: Vec::new(),
         live: HashMap::new(),
         settings: HashMap::new(),
@@ -140,6 +148,18 @@ impl Farm {
                 self.session = Some(s);
                 self.state = "farming";
             }
+            Err(e) if rate_limited(&e).is_some() => {
+                let wait = rate_limited(&e)
+                    .and_then(|r| r.retry_after)
+                    .unwrap_or(RATE_LIMIT_PAUSE)
+                    .clamp(Duration::from_secs(30), Duration::from_secs(900));
+                let msg = format!("{e:#}: checks paused for {}s", wait.as_secs());
+                eprintln!("kick: {msg}");
+                self.errors.set(msg);
+                self.paused_until = Some(Instant::now() + wait);
+                self.session = Some(s);
+                self.state = "farming";
+            }
             Err(e) => self.fail(e),
         }
     }
@@ -165,12 +185,17 @@ impl Farm {
             eprintln!("kick: {e:#}");
             self.state = "error";
         }
-        self.last_error = Some(format!("{e:#}"));
+        self.errors.set(format!("{e:#}"));
     }
 
     async fn farm(&mut self, s: &Session, cfg: &PlatformConfig) -> Result<()> {
+        if self.paused_until.is_some_and(|t| Instant::now() < t) {
+            return Ok(());
+        }
+        self.paused_until = None;
         let candidates = scheduler::candidates(cfg);
         let full = self.last_full.is_none_or(|t| t.elapsed() >= FULL_REFRESH);
+        self.errors.begin_round(full);
         let to_check: Vec<String> = if full {
             candidates
                 .iter()
@@ -181,7 +206,10 @@ impl Farm {
             self.slots.iter().flatten().cloned().collect()
         };
 
-        for slug in &to_check {
+        for (i, slug) in to_check.iter().enumerate() {
+            if full && i > 0 {
+                tokio::time::sleep(PACE).await;
+            }
             match s.kick.channel(slug).await {
                 Ok(Some(info)) => match info.live {
                     Some(live) => {
@@ -197,8 +225,7 @@ impl Farm {
                     self.live.remove(slug);
                     continue;
                 }
-                Err(e) if is_unauthorized(&e) => return Err(e),
-                Err(e) => self.warn(slug, &e),
+                Err(e) => self.soft(slug, e)?,
             }
             if self.live.contains_key(slug)
                 && self
@@ -259,6 +286,7 @@ impl Farm {
         }
         self.slots = new;
         self.sync_watchers(s);
+        self.errors.end_round(full);
         Ok(())
     }
 
@@ -324,8 +352,7 @@ impl Farm {
                 }
             }
             Ok(None) => {}
-            Err(e) if is_unauthorized(&e) => return Err(e),
-            Err(e) => self.warn(slug, &e.context("follow check")),
+            Err(e) => self.soft(slug, e.context("follow check"))?,
         }
         Ok(())
     }
@@ -333,8 +360,7 @@ impl Farm {
     async fn check_points(&mut self, s: &Session, slug: &str) -> Result<()> {
         match s.kick.points(slug).await {
             Ok(balance) => self.record_balance(slug, balance),
-            Err(e) if is_unauthorized(&e) => return Err(e),
-            Err(e) => self.warn(slug, &e),
+            Err(e) => self.soft(slug, e)?,
         }
         Ok(())
     }
@@ -360,7 +386,16 @@ impl Farm {
             eprintln!("kick: {slug}: {msg}");
             self.warned.insert(slug.to_owned(), msg.clone());
         }
-        self.last_error = Some(format!("{slug}: {msg}"));
+        self.errors.set(format!("{slug}: {msg}"));
+    }
+
+    /// A rejected login or a rate limit ends the round; other errors are logged.
+    fn soft(&mut self, slug: &str, e: anyhow::Error) -> Result<()> {
+        if is_unauthorized(&e) || rate_limited(&e).is_some() {
+            return Err(e);
+        }
+        self.warn(slug, &e);
+        Ok(())
     }
 
     fn log_row(&self, slug: &str, event: &str, balance: Option<i64>, delta: Option<i64>) {
@@ -397,7 +432,8 @@ impl Farm {
                 .map(|(c, b)| (c.clone(), *b))
                 .collect(),
             earned: self.earned,
-            last_error: self.last_error.clone(),
+            last_error: self.errors.message(),
+            last_error_age_secs: self.errors.age_secs(),
             not_followed: candidates
                 .iter()
                 .filter(|c| matches!(self.follows.get(*c), Some((false, _))))

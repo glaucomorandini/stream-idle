@@ -10,6 +10,7 @@
 //! Config: ~/.config/stream-idle/config.toml. Logins: OS keyring. Points
 //! history: ~/.local/state/stream-idle/points.csv. Logs: stdout/stderr (journald).
 
+mod errors;
 mod farm_kick;
 mod farm_twitch;
 mod login;
@@ -153,6 +154,7 @@ fn print_platform(name: &str, p: &PlatformStatus) {
     }
     println!("  earned since the daemon started: {}", p.earned);
     if let Some(e) = &p.last_error {
-        println!("  last error: {e}");
+        let when = p.last_error_age_secs.map(ipc::ago).unwrap_or_default();
+        println!("  last error ({when}): {e}");
     }
 }

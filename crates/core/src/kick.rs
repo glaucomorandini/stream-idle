@@ -15,7 +15,7 @@
 
 use std::time::Duration;
 
-use crate::Unauthorized;
+use crate::{RateLimited, Unauthorized};
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::header::{self, AUTHORIZATION, HeaderMap, HeaderValue};
@@ -84,14 +84,14 @@ impl Kick {
         Ok(Self { http, auth })
     }
 
+    /// GET with the session. A 5xx is retried once after a second (Kick
+    /// answers 500 now and then); 429 becomes [`RateLimited`].
     async fn get(&self, url: &str) -> Result<Option<Value>> {
-        let resp = self
-            .http
-            .get(url)
-            .header(AUTHORIZATION, self.auth.clone())
-            .send()
-            .await
-            .with_context(|| format!("GET {url}"))?;
+        let mut resp = self.send_get(url).await?;
+        if resp.status().is_server_error() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            resp = self.send_get(url).await?;
+        }
         match resp.status() {
             s if s.is_success() => Ok(Some(
                 resp.json()
@@ -100,6 +100,19 @@ impl Kick {
             )),
             StatusCode::NOT_FOUND => Ok(None),
             StatusCode::UNAUTHORIZED => bail!(Unauthorized("Kick")),
+            StatusCode::TOO_MANY_REQUESTS => {
+                let retry_after = resp
+                    .headers()
+                    .get(header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .map(Duration::from_secs);
+                Err(anyhow::Error::new(RateLimited {
+                    platform: "Kick",
+                    retry_after,
+                })
+                .context(format!("GET {url}")))
+            }
             StatusCode::FORBIDDEN => {
                 let body = resp.text().await.unwrap_or_default();
                 if body.contains("cf-") || body.contains("security policy") {
@@ -109,6 +122,15 @@ impl Kick {
             }
             s => bail!("GET {url}: HTTP {s}"),
         }
+    }
+
+    async fn send_get(&self, url: &str) -> Result<reqwest::Response> {
+        self.http
+            .get(url)
+            .header(AUTHORIZATION, self.auth.clone())
+            .send()
+            .await
+            .with_context(|| format!("GET {url}"))
     }
 
     /// The logged-in username, or `None` when Kick does not accept the token.

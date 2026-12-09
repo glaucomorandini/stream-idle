@@ -405,7 +405,8 @@ fn status_ui(ui: &mut egui::Ui, p: Platform, status: Option<&PlatformStatus>, ch
     }
     ui.label(format!("Earned since the daemon started: {}", s.earned));
     if let Some(e) = &s.last_error {
-        ui.colored_label(AMBER, format!("Last error: {e}"));
+        let when = s.last_error_age_secs.map(ipc::ago).unwrap_or_default();
+        ui.colored_label(AMBER, format!("Last error ({when}): {e}"));
     }
     if !channels.is_empty() {
         ui.add_space(4.0);
