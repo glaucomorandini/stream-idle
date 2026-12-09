@@ -37,6 +37,9 @@ pub struct Status {
     pub kick: PlatformStatus,
     /// Set while config.toml is broken (the daemon then farms nothing).
     pub config_error: Option<String>,
+    /// The daemon's own RAM and CPU time.
+    #[serde(default)]
+    pub usage: Option<crate::usage::Usage>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

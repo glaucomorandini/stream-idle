@@ -8,6 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use stream_idle_core::config::{self, Config};
 use stream_idle_core::ipc::{self, Request, Response};
+use stream_idle_core::usage;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
@@ -75,11 +76,15 @@ async fn handle(
     let mut line = String::new();
     BufReader::new(read.take(4096)).read_line(&mut line).await?;
     let resp = match serde_json::from_str::<Request>(&line) {
-        Ok(Request::Status) => Response {
-            ok: true,
-            status: Some(shared.status()),
-            ..Response::default()
-        },
+        Ok(Request::Status) => {
+            let mut status = shared.status();
+            status.usage = usage::of_self();
+            Response {
+                ok: true,
+                status: Some(status),
+                ..Response::default()
+            }
+        }
         Ok(Request::Reload) => match config::load(&shared.config_path) {
             Ok(cfg) => {
                 cfg_tx.send_replace(Arc::new(cfg));

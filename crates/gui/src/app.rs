@@ -10,6 +10,7 @@ use anyhow::{Result, anyhow};
 use eframe::egui::{self, Color32, RichText};
 use stream_idle_core::config::{self, Config, MAX_SLOTS, Mode, PAYING_SLOTS, PlatformConfig};
 use stream_idle_core::ipc::{self, PlatformStatus, Request};
+use stream_idle_core::usage::{self, Usage};
 use zeroize::Zeroizing;
 
 use crate::work::{self, DaemonView, Job, Shared, lock};
@@ -452,8 +453,31 @@ fn status_ui(ui: &mut egui::Ui, p: Platform, status: Option<&PlatformStatus>, ch
     }
 }
 
+/// "13.7 MB · 0.1% CPU", or a dash when unknown.
+fn usage_text(u: Option<(Usage, f64)>) -> String {
+    u.map_or_else(
+        || "—".into(),
+        |(u, cpu)| format!("{} · {cpu:.1}% CPU", usage::megabytes(u.rss_bytes)),
+    )
+}
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        egui::Panel::bottom("usage").show(ui, |ui| {
+            let (daemon, window) = {
+                let v = lock(&self.daemon);
+                (v.daemon_usage, v.window_usage)
+            };
+            ui.horizontal(|ui| {
+                ui.weak(format!("daemon {}", usage_text(daemon)));
+                ui.add_space(16.0);
+                ui.weak(format!("window {}", usage_text(window)));
+            })
+            .response
+            .on_hover_text(
+                "RAM in use and CPU (% of one core) over the last few seconds. The daemon does the farming; closing the window frees its share.",
+            );
+        });
         egui::CentralPanel::default().show(ui, |ui| {
             let daemon_error = lock(&self.daemon).error.clone();
             ui.horizontal(|ui| {

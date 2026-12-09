@@ -5,11 +5,12 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use eframe::egui;
 use stream_idle_core::ipc::{self, Request, Status};
+use stream_idle_core::usage::{self, Usage};
 use stream_idle_core::{login, secrets, twitch};
 use zeroize::Zeroizing;
 
@@ -45,23 +46,50 @@ impl Job {
 pub struct DaemonView {
     pub status: Option<Status>,
     pub error: Option<String>,
+    /// RAM and CPU % of the daemon and of this window, from the last two polls.
+    pub daemon_usage: Option<(Usage, f64)>,
+    pub window_usage: Option<(Usage, f64)>,
+}
+
+/// Turns successive usage samples into (latest sample, CPU % since the previous one).
+#[derive(Default)]
+struct CpuMeter {
+    last: Option<(Usage, Instant)>,
+}
+
+impl CpuMeter {
+    fn sample(&mut self, now: Option<Usage>) -> Option<(Usage, f64)> {
+        let Some(now) = now else {
+            self.last = None;
+            return None;
+        };
+        let at = Instant::now();
+        let pct = self.last.map_or(0.0, |(prev, t)| {
+            usage::cpu_percent(prev, now, (at - t).as_secs_f64())
+        });
+        self.last = Some((now, at));
+        Some((now, pct))
+    }
 }
 
 /// Polls the daemon every 5 s; send `()` on the returned channel to poll now.
 pub fn poll_status(ctx: egui::Context, out: Shared<DaemonView>) -> Sender<()> {
     let (tx, rx) = mpsc::channel::<()>();
     thread::spawn(move || {
+        let (mut daemon_cpu, mut window_cpu) = (CpuMeter::default(), CpuMeter::default());
         loop {
-            let view = match ipc::send(&Request::Status) {
+            let mut view = match ipc::send(&Request::Status) {
                 Ok(r) => DaemonView {
                     status: r.status,
-                    error: None,
+                    ..DaemonView::default()
                 },
                 Err(e) => DaemonView {
-                    status: None,
                     error: Some(format!("{e:#}")),
+                    ..DaemonView::default()
                 },
             };
+            view.daemon_usage = daemon_cpu.sample(view.status.as_ref().and_then(|s| s.usage));
+            view.window_usage = window_cpu.sample(usage::of_self());
             *lock(&out) = view;
             ctx.request_repaint();
             match rx.recv_timeout(Duration::from_secs(5)) {

@@ -10,6 +10,7 @@ pub mod secrets;
 pub mod stats;
 pub mod twitch;
 pub mod twitch_pubsub;
+pub mod usage;
 
 use std::fmt;
 
