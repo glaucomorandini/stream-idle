@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use crate::Unauthorized;
+use crate::rewards::{self, RawReward, Reward};
 use crate::secrets::TwitchCreds;
 
 /// Client id of the Twitch Android TV app. Device-code login works with it.
@@ -241,27 +242,7 @@ impl Twitch {
     }
 
     async fn post_gql(&self, name: &str, body: &Value) -> Result<Value> {
-        let resp = self
-            .http
-            .post(GQL_URL)
-            .header(AUTHORIZATION, self.auth.clone())
-            .header("Client-Id", CLIENT_ID)
-            .header("Client-Session-Id", &self.session_id)
-            .header("Client-Version", &self.client_version)
-            .header("X-Device-Id", &self.device_id)
-            .json(body)
-            .send()
-            .await
-            .with_context(|| format!("GQL {name}: request failed"))?;
-        if resp.status() == StatusCode::UNAUTHORIZED {
-            return Err(anyhow::Error::new(Unauthorized("Twitch")).context(format!("GQL {name}")));
-        }
-        let v: Value = resp
-            .error_for_status()
-            .with_context(|| format!("GQL {name}: HTTP error"))?
-            .json()
-            .await
-            .with_context(|| format!("GQL {name}: response is not JSON"))?;
+        let v = self.post_gql_value(name, body, None).await?;
         if let Some(errors) = v.get("errors").and_then(Value::as_array) {
             let msgs: Vec<&str> = errors
                 .iter()
@@ -270,6 +251,63 @@ impl Twitch {
             bail!("GQL {name}: {}", msgs.join("; "));
         }
         Ok(v)
+    }
+
+    /// The raw response, GraphQL errors included; `integrity` is Twitch's
+    /// anti-bot token when a mutation asked for one.
+    async fn post_gql_value(
+        &self,
+        name: &str,
+        body: &Value,
+        integrity: Option<&str>,
+    ) -> Result<Value> {
+        let mut req = self
+            .http
+            .post(GQL_URL)
+            .header(AUTHORIZATION, self.auth.clone())
+            .header("Client-Id", CLIENT_ID)
+            .header("Client-Session-Id", &self.session_id)
+            .header("Client-Version", &self.client_version)
+            .header("X-Device-Id", &self.device_id);
+        if let Some(token) = integrity {
+            req = req.header("Client-Integrity", token);
+        }
+        let resp = req
+            .json(body)
+            .send()
+            .await
+            .with_context(|| format!("GQL {name}: request failed"))?;
+        if resp.status() == StatusCode::UNAUTHORIZED {
+            return Err(anyhow::Error::new(Unauthorized("Twitch")).context(format!("GQL {name}")));
+        }
+        resp.error_for_status()
+            .with_context(|| format!("GQL {name}: HTTP error"))?
+            .json()
+            .await
+            .with_context(|| format!("GQL {name}: response is not JSON"))
+    }
+
+    /// Twitch's anti-bot token for mutations that ask for one.
+    async fn integrity_token(&self) -> Result<String> {
+        let v: Value = self
+            .http
+            .post("https://gql.twitch.tv/integrity")
+            .header(AUTHORIZATION, self.auth.clone())
+            .header("Client-Id", CLIENT_ID)
+            .header("Client-Session-Id", &self.session_id)
+            .header("Client-Version", &self.client_version)
+            .header("X-Device-Id", &self.device_id)
+            .send()
+            .await
+            .context("integrity token request failed")?
+            .error_for_status()
+            .context("Twitch refused the integrity token")?
+            .json()
+            .await?;
+        v["token"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow!("Twitch sent no integrity token"))
     }
 
     pub async fn channel_id(&self, login: &str) -> Result<Option<String>> {
@@ -370,6 +408,92 @@ impl Twitch {
             bail!("follow not confirmed by Twitch");
         }
         Ok(())
+    }
+
+    /// A channel's id, the account's balance there and its PokeIdle rewards.
+    pub async fn channel_rewards(&self, login: &str) -> Result<(String, Option<i64>, Vec<Reward>)> {
+        const QUERY: &str = "query ChannelRewards($login: String!) { user(login: $login) { id channel { self { communityPoints { balance } } communityPointsSettings { customRewards { id title prompt cost isEnabled isPaused isInStock cooldownExpiresAt } } } } }";
+        let v = self
+            .gql_raw("ChannelRewards", QUERY, json!({ "login": login }))
+            .await?;
+        let user = v
+            .pointer("/data/user")
+            .filter(|u| !u.is_null())
+            .ok_or_else(|| anyhow!("channel {login} not found on Twitch"))?;
+        let id = user["id"]
+            .as_str()
+            .ok_or_else(|| anyhow!("no id for {login}"))?
+            .to_owned();
+        let balance = user
+            .pointer("/channel/self/communityPoints/balance")
+            .and_then(Value::as_i64);
+        let raw = user
+            .pointer("/channel/communityPointsSettings/customRewards")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|r| RawReward {
+                id: r["id"].as_str().unwrap_or_default().to_owned(),
+                title: r["title"].as_str().unwrap_or_default().to_owned(),
+                about: r["prompt"].as_str().unwrap_or_default().to_owned(),
+                cost: r["cost"].as_i64().unwrap_or(i64::MAX),
+                enabled: r["isEnabled"].as_bool().unwrap_or(false),
+                blocked: if r["isPaused"].as_bool() == Some(true) {
+                    Some("paused by the channel".into())
+                } else if r["isInStock"].as_bool() == Some(false) {
+                    Some("out of stock".into())
+                } else if !r["cooldownExpiresAt"].is_null() {
+                    Some("cooling down".into())
+                } else {
+                    None
+                },
+            })
+            .collect();
+        Ok((id, balance, rewards::pokeidle(raw)))
+    }
+
+    /// Spends points on a reward. If Twitch asks for its anti-bot token,
+    /// it is fetched once and the request is repeated.
+    pub async fn redeem(&self, channel_id: &str, reward: &Reward) -> Result<()> {
+        const MUTATION: &str = "mutation Redeem($input: RedeemCommunityPointsCustomRewardInput!) { redeemCommunityPointsCustomReward(input: $input) { redemption { id } error { code } } }";
+        let prompt = (!reward.prompt.is_empty()).then_some(reward.prompt.as_str());
+        let body = json!({ "query": MUTATION, "variables": { "input": {
+            "channelID": channel_id, "cost": reward.cost, "prompt": prompt,
+            "rewardID": reward.id, "title": reward.title, "transactionID": random_hex32()?,
+        } } });
+        let mut integrity: Option<String> = None;
+        loop {
+            let v = self
+                .post_gql_value("Redeem", &body, integrity.as_deref())
+                .await?;
+            let errors = v["errors"].as_array().cloned().unwrap_or_default();
+            let challenged = v.pointer("/extensions/challenge").is_some()
+                || errors.iter().any(|e| {
+                    e.pointer("/extensions/code").and_then(Value::as_str)
+                        == Some("IntegrityCheckFailed")
+                });
+            if !challenged {
+                if let Some(code) = v
+                    .pointer("/data/redeemCommunityPointsCustomReward/error/code")
+                    .and_then(Value::as_str)
+                {
+                    bail!("Twitch refused the redeem: {code}");
+                }
+                if let Some(msg) = errors.first().and_then(|e| e["message"].as_str()) {
+                    bail!("Twitch refused the redeem: {msg}");
+                }
+                if v.pointer("/data/redeemCommunityPointsCustomReward/redemption/id")
+                    .is_none_or(Value::is_null)
+                {
+                    bail!("Twitch did not confirm the redeem");
+                }
+                return Ok(());
+            }
+            if integrity.is_some() {
+                bail!("Twitch's anti-bot check refused the redeem");
+            }
+            integrity = Some(self.integrity_token().await?);
+        }
     }
 
     pub async fn join_raid(&self, raid_id: &str) -> Result<()> {

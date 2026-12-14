@@ -15,6 +15,7 @@
 
 use std::time::Duration;
 
+use crate::rewards::{self, RawReward, Reward};
 use crate::{RateLimited, Unauthorized};
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
@@ -176,6 +177,68 @@ impl Kick {
             .get(&format!("{MAIN}/api/v2/channels/{slug}/me"))
             .await?;
         Ok(v.and_then(|v| v["is_following"].as_bool()))
+    }
+
+    /// The channel's PokeIdle rewards.
+    pub async fn channel_rewards(&self, slug: &str) -> Result<Vec<Reward>> {
+        let v = self
+            .get(&format!("{MAIN}/api/v2/channels/{slug}/rewards"))
+            .await?
+            .ok_or_else(|| anyhow!("channel {slug} not found on Kick"))?;
+        let raw = v["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|r| RawReward {
+                id: match &r["id"] {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                },
+                title: r["title"].as_str().unwrap_or_default().to_owned(),
+                about: r["description"].as_str().unwrap_or_default().to_owned(),
+                cost: r["cost"].as_i64().unwrap_or(i64::MAX),
+                enabled: r["is_enabled"].as_bool().unwrap_or(false),
+                blocked: (r["is_paused"].as_bool() == Some(true))
+                    .then(|| "paused by the channel".into()),
+            })
+            .collect();
+        Ok(rewards::pokeidle(raw))
+    }
+
+    /// Spends points on a reward (not behind Kick's bot protection, unlike follows).
+    pub async fn redeem(&self, slug: &str, reward_id: &str) -> Result<()> {
+        let url = format!("{MAIN}/api/v2/channels/{slug}/rewards/{reward_id}/redeem");
+        let resp = self
+            .http
+            .post(&url)
+            .header(AUTHORIZATION, self.auth.clone())
+            .json(&json!({ "transaction_id": rewards::transaction_id(), "message": "" }))
+            .send()
+            .await
+            .with_context(|| format!("POST {url}"))?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        match status {
+            StatusCode::UNAUTHORIZED => bail!(Unauthorized("Kick")),
+            StatusCode::TOO_MANY_REQUESTS => {
+                bail!(RateLimited {
+                    platform: "Kick",
+                    retry_after: None
+                })
+            }
+            _ => {
+                let v: Value = resp.json().await.unwrap_or(Value::Null);
+                let msg: String = v["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(120)
+                    .collect();
+                bail!("Kick refused the redeem: HTTP {status} {msg}")
+            }
+        }
     }
 
     pub async fn points(&self, slug: &str) -> Result<i64> {

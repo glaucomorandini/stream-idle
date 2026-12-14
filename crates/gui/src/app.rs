@@ -10,10 +10,12 @@ use anyhow::{Result, anyhow};
 use eframe::egui::{self, Color32, RichText};
 use stream_idle_core::config::{self, Config, MAX_SLOTS, Mode, PAYING_SLOTS, PlatformConfig};
 use stream_idle_core::ipc::{self, PlatformStatus, Request};
+use stream_idle_core::redeem::Site;
+use stream_idle_core::rewards::{Bonus, Reward};
 use stream_idle_core::usage::{self, Usage};
 use zeroize::Zeroizing;
 
-use crate::work::{self, DaemonView, Job, Shared, lock};
+use crate::work::{self, DaemonView, Job, RedeemStep, Shared, lock};
 
 const GREEN: Color32 = Color32::from_rgb(110, 200, 120);
 const RED: Color32 = Color32::from_rgb(230, 110, 100);
@@ -54,6 +56,13 @@ impl Platform {
 
     fn idx(self) -> usize {
         self as usize
+    }
+
+    fn site(self) -> Site {
+        match self {
+            Platform::Twitch => Site::Twitch,
+            Platform::Kick => Site::Kick,
+        }
     }
 
     fn channel_url(self, channel: &str) -> String {
@@ -129,6 +138,7 @@ pub struct App {
     kick_paste: Zeroizing<String>,
     show_paste: bool,
     confirm_logout: [bool; 2],
+    redeem: Shared<Option<work::RedeemDialog>>,
 }
 
 impl App {
@@ -159,6 +169,7 @@ impl App {
             kick_paste: Zeroizing::new(String::new()),
             show_paste: false,
             confirm_logout: [false, false],
+            redeem: Arc::default(),
         }
     }
 
@@ -266,7 +277,118 @@ impl App {
             ui.weak("A slot runs as auto while its pick is offline, and switches back when it goes live.");
         }
         ui.separator();
-        status_ui(ui, p, status.as_ref(), &self.edits[p.idx()].channel_list());
+        let clicked = status_ui(ui, p, status.as_ref(), &self.edits[p.idx()].channel_list());
+        if let Some(channel) = clicked {
+            work::open_redeem(ui.ctx(), &self.redeem, p.site(), channel);
+        }
+    }
+
+    /// The redeem dialog, while one is open.
+    fn redeem_window(&mut self, ctx: &egui::Context) {
+        let mut close = false;
+        let mut confirmed: Option<(Site, String, Reward)> = None;
+        {
+            let mut guard = lock(&self.redeem);
+            let Some(d) = guard.as_mut() else { return };
+            let site_name = match d.site {
+                Site::Twitch => "Twitch",
+                Site::Kick => "Kick",
+            };
+            egui::Window::new(format!("Redeem on {} ({site_name})", d.channel))
+                .id(egui::Id::unique("redeem-dialog"))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    let busy = matches!(d.step, RedeemStep::Loading | RedeemStep::Working);
+                    match &d.step {
+                        RedeemStep::Loading | RedeemStep::Working => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(if matches!(d.step, RedeemStep::Loading) {
+                                    "Reading the rewards…"
+                                } else {
+                                    "Redeeming…"
+                                });
+                            });
+                        }
+                        RedeemStep::Failed(m) => {
+                            ui.colored_label(RED, m);
+                        }
+                        RedeemStep::Done(m) => {
+                            ui.colored_label(GREEN, m);
+                        }
+                        RedeemStep::Ready => {}
+                    }
+                    if let Some(list) = &d.list {
+                        ui.label(match list.balance {
+                            Some(b) => format!("Your points here: {b}"),
+                            None => "Your points here: unknown".into(),
+                        });
+                        if list.rewards.is_empty() {
+                            ui.weak("No PokeIdle rewards on this channel.");
+                        }
+                        egui::Grid::new("redeem-grid").show(ui, |ui| {
+                            for bonus in Bonus::ALL {
+                                let items: Vec<&Reward> =
+                                    list.rewards.iter().filter(|r| r.bonus == bonus).collect();
+                                if items.is_empty() {
+                                    continue;
+                                }
+                                ui.label(bonus.label());
+                                ui.horizontal(|ui| {
+                                    for r in items {
+                                        let affordable = list.balance.is_none_or(|b| b >= r.cost);
+                                        let hover = match (&r.blocked, affordable) {
+                                            (Some(why), _) => format!("{} ({why})", r.title),
+                                            (None, false) => {
+                                                format!("{} (not enough points)", r.title)
+                                            }
+                                            (None, true) => r.title.clone(),
+                                        };
+                                        let button = egui::Button::new(format!("{} pts", r.cost));
+                                        if ui
+                                            .add_enabled(
+                                                affordable && r.blocked.is_none() && !busy,
+                                                button,
+                                            )
+                                            .on_hover_text(hover.clone())
+                                            .on_disabled_hover_text(hover)
+                                            .clicked()
+                                        {
+                                            d.confirm = Some(r.clone());
+                                        }
+                                    }
+                                });
+                                ui.end_row();
+                            }
+                        });
+                    }
+                    if let Some(r) = d.confirm.clone() {
+                        ui.separator();
+                        ui.label(format!("Redeem \"{}\" for {} points?", r.title, r.cost));
+                        ui.horizontal(|ui| {
+                            if ui.add_enabled(!busy, egui::Button::new("Redeem")).clicked() {
+                                confirmed = Some((d.site, d.channel.clone(), r));
+                                d.confirm = None;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                d.confirm = None;
+                            }
+                        });
+                    }
+                    ui.separator();
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+        }
+        if close {
+            *lock(&self.redeem) = None;
+        }
+        if let Some((site, channel, reward)) = confirmed {
+            work::redeem_reward(ctx, &self.redeem, &self.refresh, site, channel, reward);
+        }
     }
 
     fn account_ui(&mut self, ui: &mut egui::Ui, p: Platform, status: Option<&PlatformStatus>) {
@@ -384,11 +506,16 @@ impl App {
     }
 }
 
-fn status_ui(ui: &mut egui::Ui, p: Platform, status: Option<&PlatformStatus>, channels: &[String]) {
+/// Returns the channel whose Redeem button was clicked.
+fn status_ui(
+    ui: &mut egui::Ui,
+    p: Platform,
+    status: Option<&PlatformStatus>,
+    channels: &[String],
+) -> Option<String> {
     let id = p.name();
-    let Some(s) = status else {
-        return;
-    };
+    let mut clicked = None;
+    let s = status?;
     ui.label(RichText::new("Watching now").strong());
     if s.slots.is_empty() {
         ui.weak("nothing");
@@ -432,8 +559,16 @@ fn status_ui(ui: &mut egui::Ui, p: Platform, status: Option<&PlatformStatus>, ch
                                     .map(|b| format!("{b} pts"))
                                     .unwrap_or_default(),
                             );
-                            if s.not_followed.contains(c) {
-                                ui.horizontal(|ui| {
+                            ui.horizontal(|ui| {
+                                if s.account.is_some()
+                                    && ui
+                                        .small_button("Redeem")
+                                        .on_hover_text("Spend points on a PokeIdle bonus (asks to confirm).")
+                                        .clicked()
+                                {
+                                    clicked = Some(c.clone());
+                                }
+                                if s.not_followed.contains(c) {
                                     ui.colored_label(AMBER, "not followed");
                                     if ui
                                         .small_button("Follow")
@@ -442,15 +577,14 @@ fn status_ui(ui: &mut egui::Ui, p: Platform, status: Option<&PlatformStatus>, ch
                                     {
                                         work::open_url(&p.channel_url(c));
                                     }
-                                });
-                            } else {
-                                ui.label("");
-                            }
+                                }
+                            });
                             ui.end_row();
                         }
                     });
             });
     }
+    clicked
 }
 
 /// "13.7 MB · 0.1% CPU", or a dash when unknown.
@@ -529,5 +663,6 @@ impl eframe::App for App {
                     });
                 });
         });
+        self.redeem_window(ui.ctx());
     }
 }

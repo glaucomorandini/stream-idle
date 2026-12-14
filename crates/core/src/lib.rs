@@ -5,6 +5,8 @@ pub mod config;
 pub mod ipc;
 pub mod kick;
 pub mod login;
+pub mod redeem;
+pub mod rewards;
 pub mod scheduler;
 pub mod secrets;
 pub mod stats;

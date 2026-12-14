@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow, bail};
 use eframe::egui;
 use stream_idle_core::ipc::{self, Request, Status};
+use stream_idle_core::redeem::{self, ChannelRewards, Site};
+use stream_idle_core::rewards::Reward;
 use stream_idle_core::usage::{self, Usage};
 use stream_idle_core::{login, secrets, twitch};
 use zeroize::Zeroizing;
@@ -257,5 +259,104 @@ pub fn kick_logout(ctx: &egui::Context, job: &Shared<Job>, refresh: &Sender<()>)
         secrets::delete_kick()?;
         notify_daemon();
         Ok("Logged out of Kick: token deleted.".into())
+    });
+}
+
+/// Where the redeem dialog is.
+#[derive(Clone)]
+pub enum RedeemStep {
+    Loading,
+    Ready,
+    Working,
+    Failed(String),
+    Done(String),
+}
+
+/// The redeem dialog for one channel (one open at a time).
+pub struct RedeemDialog {
+    pub site: Site,
+    pub channel: String,
+    pub list: Option<ChannelRewards>,
+    pub step: RedeemStep,
+    /// A reward waiting for the user's confirmation.
+    pub confirm: Option<Reward>,
+}
+
+/// Updates the dialog if it still shows `channel` (the user may have closed it).
+fn update_dialog(
+    slot: &Shared<Option<RedeemDialog>>,
+    site: Site,
+    channel: &str,
+    f: impl FnOnce(&mut RedeemDialog),
+) {
+    if let Some(d) = lock(slot).as_mut()
+        && d.site == site
+        && d.channel == channel
+    {
+        f(d);
+    }
+}
+
+fn read_rewards(site: Site, channel: &str) -> Result<ChannelRewards> {
+    let creds = redeem::load_creds(site)?;
+    runtime()?.block_on(redeem::list(&creds, channel))
+}
+
+/// Opens the dialog and reads the channel's PokeIdle rewards and balance.
+pub fn open_redeem(
+    ctx: &egui::Context,
+    slot: &Shared<Option<RedeemDialog>>,
+    site: Site,
+    channel: String,
+) {
+    *lock(slot) = Some(RedeemDialog {
+        site,
+        channel: channel.clone(),
+        list: None,
+        step: RedeemStep::Loading,
+        confirm: None,
+    });
+    let (ctx, slot) = (ctx.clone(), slot.clone());
+    thread::spawn(move || {
+        let result = read_rewards(site, &channel);
+        update_dialog(&slot, site, &channel, |d| match result {
+            Ok(list) => {
+                d.list = Some(list);
+                d.step = RedeemStep::Ready;
+            }
+            Err(e) => d.step = RedeemStep::Failed(format!("{e:#}")),
+        });
+        ctx.request_repaint();
+    });
+}
+
+/// Redeems a confirmed reward, then re-reads the balance.
+pub fn redeem_reward(
+    ctx: &egui::Context,
+    slot: &Shared<Option<RedeemDialog>>,
+    refresh: &Sender<()>,
+    site: Site,
+    channel: String,
+    reward: Reward,
+) {
+    update_dialog(slot, site, &channel, |d| d.step = RedeemStep::Working);
+    let (ctx, slot, refresh) = (ctx.clone(), slot.clone(), refresh.clone());
+    thread::spawn(move || {
+        let result = redeem::load_creds(site)
+            .and_then(|creds| runtime()?.block_on(redeem::redeem(&creds, &channel, &reward.id)));
+        let fresh = read_rewards(site, &channel).ok();
+        update_dialog(&slot, site, &channel, |d| {
+            if fresh.is_some() {
+                d.list = fresh;
+            }
+            d.step = match result {
+                Ok(r) => {
+                    RedeemStep::Done(format!("Redeemed \"{}\" for {} points.", r.title, r.cost))
+                }
+                Err(e) => RedeemStep::Failed(format!("{e:#}")),
+            };
+        });
+        let _ = refresh.send(());
+        ctx.request_repaint();
     });
 }

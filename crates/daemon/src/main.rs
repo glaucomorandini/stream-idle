@@ -22,6 +22,8 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result, anyhow};
 use stream_idle_core::config::{self, Config, Mode};
 use stream_idle_core::ipc::{self, PlatformStatus, Request};
+use stream_idle_core::redeem;
+use stream_idle_core::rewards::Bonus;
 use stream_idle_core::stats::PointsLog;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
@@ -33,7 +35,9 @@ const USAGE: &str = "usage:
   stream-idled status      show what the daemon is doing
   stream-idled reload      re-read config.toml
   stream-idled twitch-login | twitch-logout
-  stream-idled kick-login   | kick-logout";
+  stream-idled kick-login   | kick-logout
+  stream-idled rewards <twitch|kick> CHANNEL                    list the PokeIdle rewards
+  stream-idled redeem  <twitch|kick> CHANNEL <xp|capture|shiny> COST";
 
 fn main() {
     stream_idle_core::init_tls();
@@ -57,6 +61,8 @@ fn run() -> Result<()> {
         Some("twitch-logout") => login::twitch_logout(),
         Some("kick-login") => login::kick_login(),
         Some("kick-logout") => login::kick_logout(),
+        Some("rewards") => rewards_cmd(&args[1..]),
+        Some("redeem") => redeem_cmd(&args[1..]),
         _ => {
             eprintln!("{USAGE}");
             std::process::exit(2);
@@ -109,6 +115,77 @@ fn daemon() -> Result<()> {
         server::cleanup();
         Ok(())
     })
+}
+
+fn site_and_channel(args: &[String]) -> Result<(redeem::Site, String)> {
+    let site = args
+        .first()
+        .and_then(|s| redeem::Site::parse(s))
+        .ok_or_else(|| anyhow!("first argument: twitch or kick\n{USAGE}"))?;
+    let channel = args
+        .get(1)
+        .map(|c| config::channel_name(c))
+        .filter(|c| !c.is_empty())
+        .ok_or_else(|| anyhow!("missing channel\n{USAGE}"))?;
+    Ok((site, channel))
+}
+
+fn rewards_cmd(args: &[String]) -> Result<()> {
+    let (site, channel) = site_and_channel(args)?;
+    let creds = redeem::load_creds(site)?;
+    let list = runtime()?.block_on(redeem::list(&creds, &channel))?;
+    match list.balance {
+        Some(b) => println!("{channel}: {b} points"),
+        None => println!("{channel}: balance unknown"),
+    }
+    if list.rewards.is_empty() {
+        println!("  no PokeIdle rewards on this channel");
+    }
+    for r in &list.rewards {
+        let blocked = r
+            .blocked
+            .as_deref()
+            .map(|b| format!("  ({b})"))
+            .unwrap_or_default();
+        println!(
+            "  {:<8} {:>6}  {}{blocked}",
+            r.bonus.label(),
+            r.cost,
+            r.title
+        );
+    }
+    Ok(())
+}
+
+fn redeem_cmd(args: &[String]) -> Result<()> {
+    let (site, channel) = site_and_channel(args)?;
+    let bonus = args
+        .get(2)
+        .and_then(|b| Bonus::parse(b))
+        .ok_or_else(|| anyhow!("third argument: xp, capture or shiny\n{USAGE}"))?;
+    let cost: i64 = args
+        .get(3)
+        .and_then(|c| c.parse().ok())
+        .ok_or_else(|| anyhow!("fourth argument: the cost, as `rewards` lists it\n{USAGE}"))?;
+    let creds = redeem::load_creds(site)?;
+    let rt = runtime()?;
+    let list = rt.block_on(redeem::list(&creds, &channel))?;
+    let reward = list
+        .rewards
+        .iter()
+        .find(|r| r.bonus == bonus && r.cost == cost)
+        .ok_or_else(|| {
+            anyhow!(
+                "no {} reward costing {cost} on {channel}: see `stream-idled rewards`",
+                bonus.label()
+            )
+        })?;
+    let done = rt.block_on(redeem::redeem(&creds, &channel, &reward.id))?;
+    println!(
+        "Redeemed \"{}\" on {channel} for {} points.",
+        done.title, done.cost
+    );
+    Ok(())
 }
 
 fn print_status() -> Result<()> {
