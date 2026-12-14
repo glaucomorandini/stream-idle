@@ -1,13 +1,10 @@
-//! Daemon control socket: one JSON request line, one JSON response line, over
-//! `$XDG_RUNTIME_DIR/stream-idle/daemon.sock` (directory 0700, socket 0600, owner only).
+//! One JSON request and reply over the per-user daemon control channel.
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
+#[cfg(unix)]
 use std::path::PathBuf;
-use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Mode;
@@ -82,17 +79,22 @@ pub fn ago(secs: u64) -> String {
     }
 }
 
+#[cfg(unix)]
 pub fn socket_path() -> Result<PathBuf> {
     match std::env::var_os("XDG_RUNTIME_DIR") {
         Some(dir) if !dir.is_empty() => {
             Ok(PathBuf::from(dir).join("stream-idle").join("daemon.sock"))
         }
-        _ => bail!("XDG_RUNTIME_DIR is not set"),
+        _ => anyhow::bail!("XDG_RUNTIME_DIR is not set"),
     }
 }
 
-/// Sends one request to the running daemon (blocking; for CLI and GUI use).
-pub fn send(req: &Request) -> Result<Response> {
+#[cfg(unix)]
+fn exchange(line: &str) -> Result<String> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
     let path = socket_path()?;
     let mut stream = UnixStream::connect(&path).with_context(|| {
         format!(
@@ -102,13 +104,31 @@ pub fn send(req: &Request) -> Result<Response> {
     })?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
-    let mut line = serde_json::to_string(req)?;
-    line.push('\n');
     stream.write_all(line.as_bytes())?;
     let mut reply = String::new();
     BufReader::new(stream)
         .read_line(&mut reply)
         .context("no reply from the daemon")?;
+    Ok(reply)
+}
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::exchange;
+#[cfg(windows)]
+pub use windows::user_sid;
+
+#[cfg(windows)]
+pub fn pipe_name(sid: &str) -> String {
+    format!(r"\\.\pipe\stream-idle-{sid}")
+}
+
+/// Sends one request to the running daemon (blocking; for CLI and GUI use).
+pub fn send(req: &Request) -> Result<Response> {
+    let mut line = serde_json::to_string(req)?;
+    line.push('\n');
+    let reply = exchange(&line)?;
     let resp: Response = serde_json::from_str(&reply).context("bad reply from the daemon")?;
     if !resp.ok {
         return Err(anyhow!(

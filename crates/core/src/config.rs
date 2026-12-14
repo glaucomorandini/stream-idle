@@ -1,12 +1,13 @@
-//! `~/.config/stream-idle/config.toml`: channel lists and slot settings.
+//! Per-user channel lists and slot settings.
 //! It holds no secrets: logins live in the OS keyring.
 
 use std::fs;
 use std::io::Write as _;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 /// More slots than this is almost certainly a typo.
@@ -155,12 +156,14 @@ pub fn channel_name(arg: &str) -> String {
         .to_lowercase()
 }
 
+#[cfg(unix)]
 fn home() -> Result<PathBuf> {
     std::env::var_os("HOME")
         .map(PathBuf::from)
-        .ok_or_else(|| anyhow!("HOME is not set"))
+        .ok_or_else(|| anyhow::anyhow!("HOME is not set"))
 }
 
+#[cfg(unix)]
 fn xdg(var: &str, fallback: &str) -> Result<PathBuf> {
     match std::env::var_os(var) {
         Some(p) if !p.is_empty() => Ok(PathBuf::from(p)),
@@ -169,42 +172,54 @@ fn xdg(var: &str, fallback: &str) -> Result<PathBuf> {
 }
 
 pub fn config_path() -> Result<PathBuf> {
-    Ok(xdg("XDG_CONFIG_HOME", ".config")?
-        .join("stream-idle")
-        .join("config.toml"))
+    #[cfg(unix)]
+    let base = xdg("XDG_CONFIG_HOME", ".config")?;
+    #[cfg(windows)]
+    let base = app_data("APPDATA")?;
+    Ok(base.join("stream-idle").join("config.toml"))
 }
 
-/// `~/.local/state/stream-idle`, created with mode 0700.
+#[cfg(windows)]
+fn app_data(var: &str) -> Result<PathBuf> {
+    std::env::var_os(var)
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .with_context(|| format!("{var} is not set"))
+}
+
+/// Per-user directory for points history.
 pub fn state_dir() -> Result<PathBuf> {
-    let dir = xdg("XDG_STATE_HOME", ".local/state")?.join("stream-idle");
+    #[cfg(unix)]
+    let base = xdg("XDG_STATE_HOME", ".local/state")?;
+    #[cfg(windows)]
+    let base = app_data("LOCALAPPDATA")?;
+    let dir = base.join("stream-idle");
     private_dir(&dir)?;
     Ok(dir)
 }
 
 fn private_dir(dir: &std::path::Path) -> Result<()> {
     fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    #[cfg(unix)]
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-        .with_context(|| format!("cannot set permissions on {}", dir.display()))
+        .with_context(|| format!("cannot set permissions on {}", dir.display()))?;
+    Ok(())
 }
 
 /// Reads config.toml, writing the commented template first if it does not exist.
 /// Returns the config, its path and whether the template was just created.
 pub fn load_or_create() -> Result<(Result<Config>, PathBuf, bool)> {
     let path = config_path()?;
-    let mut created = false;
-    if !path.exists() {
-        if let Some(dir) = path.parent() {
-            private_dir(dir)?;
+    let created = if path.try_exists()? {
+        false
+    } else {
+        let template = config_temp(&path, TEMPLATE)?;
+        match template.persist_noclobber(&path) {
+            Ok(_) => true,
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => false,
+            Err(e) => return Err(e).with_context(|| format!("cannot create {}", path.display())),
         }
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .with_context(|| format!("cannot create {}", path.display()))?;
-        f.write_all(TEMPLATE.as_bytes())?;
-        created = true;
-    }
+    };
     Ok((load(&path), path, created))
 }
 
@@ -250,31 +265,39 @@ impl PlatformConfig {
     }
 }
 
-/// Validates and writes the config atomically (temp file + rename, mode 0600).
+fn config_temp(path: &std::path::Path, text: &str) -> Result<tempfile::NamedTempFile> {
+    let dir = path.parent().context("config path has no parent")?;
+    private_dir(dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)
+        .with_context(|| format!("cannot create a temporary config in {}", dir.display()))?;
+    file.write_all(text.as_bytes())?;
+    file.as_file().sync_all()?;
+    Ok(file)
+}
+
+/// Validates and atomically replaces the config, including on Windows.
 pub fn save(path: &std::path::Path, cfg: &Config) -> Result<()> {
     let text = cfg.to_toml();
     Config::parse(&text)?;
-    if let Some(dir) = path.parent() {
-        private_dir(dir)?;
-    }
-    let tmp = path.with_extension("toml.tmp");
-    {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .with_context(|| format!("cannot write {}", tmp.display()))?;
-        f.write_all(text.as_bytes())?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp, path).with_context(|| format!("cannot replace {}", path.display()))
+    config_temp(path, &text)?
+        .persist(path)
+        .with_context(|| format!("cannot replace {}", path.display()))?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn save_replaces_an_existing_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, TEMPLATE).unwrap();
+        let cfg = Config::disabled();
+        save(&path, &cfg).unwrap();
+        assert_eq!(load(&path).unwrap(), cfg);
+    }
 
     #[test]
     fn template_parses_to_defaults() {

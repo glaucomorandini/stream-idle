@@ -46,6 +46,21 @@ pub async fn kick_accept(token: &str) -> Result<Option<(Zeroizing<String>, Strin
     Ok(None)
 }
 
+/// Open a login or channel URL in the user's browser.
+pub fn open_url(url: &str) {
+    #[cfg(unix)]
+    {
+        use std::process::{Command, Stdio};
+        let _ = Command::new("xdg-open")
+            .arg(url)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+    #[cfg(windows)]
+    let _ = webbrowser::open(url);
+}
+
 #[cfg(test)]
 mod tests {
     use super::{clean_pasted_token, describe_token};

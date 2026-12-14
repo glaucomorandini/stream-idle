@@ -1,0 +1,36 @@
+name: Windows
+on: [push, pull_request]
+
+jobs:
+  test:
+    runs-on: windows-latest
+    env:
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --workspace --locked
+      - name: Exercise the per-user installation
+        shell: powershell
+        run: |
+          .\contrib\install.ps1
+          try {
+            $daemon = "$env:LOCALAPPDATA\Programs\stream-idle\stream-idled.exe"
+            & $daemon status
+            if ($LASTEXITCODE -ne 0) { throw 'Daemon status failed.' }
+            & $daemon reload
+            if ($LASTEXITCODE -ne 0) { throw 'Config reload failed.' }
+            if (-not (Test-Path "$env:LOCALAPPDATA\stream-idle\points.csv")) {
+              throw 'Points history was not created.'
+            }
+          } finally {
+            .\contrib\uninstall.ps1
+          }
+      - name: Package Windows executables
+        run: |
+          New-Item -ItemType Directory -Path target/package
+          Copy-Item target/x86_64-pc-windows-msvc/release/stream-idle*.exe target/package
+          Copy-Item contrib/install.ps1, contrib/uninstall.ps1, README.md target/package
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stream-idle-windows-x64
+          path: target/package

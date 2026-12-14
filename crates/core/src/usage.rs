@@ -1,9 +1,11 @@
-//! RAM and CPU time of this process, read from /proc (two tiny files: cheap).
+//! RAM and CPU time of this process, for the daemon and GUI status display.
 
 use serde::{Deserialize, Serialize};
 
 /// Linux reports CPU time in clock ticks: 100 per second on mainstream kernels.
+#[cfg(unix)]
 const TICKS_PER_SEC: f64 = 100.0;
+#[cfg(unix)]
 const PAGE_BYTES: u64 = 4096;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -14,6 +16,7 @@ pub struct Usage {
     pub cpu_secs: f64,
 }
 
+#[cfg(unix)]
 pub fn of_self() -> Option<Usage> {
     let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
     let rss_pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
@@ -26,6 +29,34 @@ pub fn of_self() -> Option<Usage> {
     Some(Usage {
         rss_bytes: rss_pages * PAGE_BYTES,
         cpu_secs: (utime + stime) / TICKS_PER_SEC,
+    })
+}
+
+#[cfg(windows)]
+pub fn of_self() -> Option<Usage> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
+    let mut memory = PROCESS_MEMORY_COUNTERS::default();
+    let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
+    // The current-process pseudo-handle needs no cleanup. All out parameters
+    // point to live, correctly sized structures.
+    unsafe {
+        let process = GetCurrentProcess();
+        let size = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        if K32GetProcessMemoryInfo(process, &mut memory, size) == 0
+            || GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) == 0
+        {
+            return None;
+        }
+    }
+    let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    Some(Usage {
+        rss_bytes: memory.WorkingSetSize as u64,
+        cpu_secs: (ticks(kernel) + ticks(user)) as f64 / 10_000_000.0,
     })
 }
 

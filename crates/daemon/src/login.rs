@@ -1,8 +1,6 @@
 //! Login and logout commands. Tokens go straight to the OS keyring; the
 //! running daemon is told to reload them.
 
-use std::process::{Command, Stdio};
-
 use anyhow::{Result, anyhow, bail};
 use stream_idle_core::ipc::{self, Request};
 use stream_idle_core::login::{self, clean_pasted_token, describe_token};
@@ -21,11 +19,7 @@ pub fn twitch_login() -> Result<()> {
             "Open {} and enter the code: {}",
             code.verification_uri, code.user_code
         );
-        let _ = Command::new("xdg-open")
-            .arg(&code.verification_uri)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        login::open_url(&code.verification_uri);
         println!("Waiting for you to approve the login...");
         let creds = twitch::finish_device_login(&http, code).await?;
         let id = twitch::validate(&http, &creds.access_token).await?;

@@ -16,5 +16,10 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
+tempfile = "3.27.0"
 toml.workspace = true
 zeroize.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+webbrowser = { version = "1.2.4", default-features = false }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_System_ProcessStatus", "Win32_System_Threading"] }

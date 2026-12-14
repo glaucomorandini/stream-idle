@@ -622,6 +622,9 @@ impl eframe::App for App {
                 ui.weak(format!("config: {}", self.path.display()));
             });
             if daemon_error.is_some() {
+                #[cfg(windows)]
+                ui.weak("Run stream-idled.exe run to start the daemon.");
+                #[cfg(unix)]
                 ui.weak("Start it with: systemctl --user start stream-idled");
             }
             if let Some(e) = &self.load_error {

@@ -138,13 +138,7 @@ fn notify_daemon() {
     let _ = ipc::send(&Request::CredentialsChanged);
 }
 
-pub fn open_url(url: &str) {
-    let _ = Command::new("xdg-open")
-        .arg(url)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
-}
+pub use login::open_url;
 
 pub fn twitch_login(ctx: &egui::Context, job: &Shared<Job>, refresh: &Sender<()>) {
     spawn_job(ctx, job, refresh, "Asking Twitch for a code…", |set| {
@@ -193,11 +187,18 @@ pub fn kick_login_window(ctx: &egui::Context, job: &Shared<Job>, refresh: &Sende
         refresh,
         "Log in to Kick in the window that opened…",
         |_| {
-            let out = Command::new(std::env::current_exe()?)
-                .arg("kick-login-window")
-                // Software rendering: the GPU paths are where WebKitGTK misbehaves most.
+            let mut child = Command::new(std::env::current_exe()?);
+            #[cfg(target_os = "linux")]
+            child
                 .env("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
-                .env("WEBKIT_DISABLE_COMPOSITING_MODE", "1")
+                .env("WEBKIT_DISABLE_COMPOSITING_MODE", "1");
+            #[cfg(windows)]
+            child.env(
+                "WEBVIEW2_USER_DATA_FOLDER",
+                stream_idle_core::config::state_dir()?.join("WebView2"),
+            );
+            let out = child
+                .arg("kick-login-window")
                 .stdin(Stdio::null())
                 .output()?;
             let last = |b: &[u8]| {

@@ -1,4 +1,4 @@
-//! Credential storage in the OS keyring (Secret Service / gnome-keyring on Linux).
+//! Credential storage in the OS keyring (Secret Service on Linux, Credential Manager on Windows).
 //!
 //! Tokens never touch the repository or a plain file: they live only in the
 //! keyring and in memory, and the in-memory copies are wiped on drop.
@@ -36,8 +36,7 @@ impl fmt::Debug for TwitchCreds {
 }
 
 fn entry(account: &str) -> Result<keyring::Entry> {
-    keyring::Entry::new(SERVICE, account)
-        .context("cannot open the OS keyring (is gnome-keyring running and unlocked?)")
+    keyring::Entry::new(SERVICE, account).context("cannot open the OS keyring")
 }
 
 fn save(account: &str, secret: &str) -> Result<()> {

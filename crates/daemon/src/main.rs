@@ -25,7 +25,6 @@ use stream_idle_core::ipc::{self, PlatformStatus, Request};
 use stream_idle_core::redeem;
 use stream_idle_core::rewards::Bonus;
 use stream_idle_core::stats::PointsLog;
-use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 
 use crate::shared::Shared;
@@ -103,18 +102,37 @@ fn daemon() -> Result<()> {
             points.clone(),
         ));
         tasks.spawn(farm_kick::run(shared.clone(), cfg_rx, points));
-        tasks.spawn(server::serve(listener, shared, cfg_tx));
+        tasks.spawn(async move {
+            if let Err(e) = server::serve(listener, shared, cfg_tx).await {
+                eprintln!("control channel failed: {e:#}");
+            }
+        });
 
-        let mut term = signal(SignalKind::terminate())?;
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => println!("stopping (SIGINT)"),
-            _ = term.recv() => println!("stopping (SIGTERM)"),
+            result = shutdown_signal() => result?,
             r = tasks.join_next() => eprintln!("a task ended unexpectedly: {r:?}"),
         }
         tasks.abort_all();
+        #[cfg(unix)]
         server::cleanup();
         Ok(())
     })
+}
+
+async fn shutdown_signal() -> Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate())?;
+        tokio::select! {
+            r = tokio::signal::ctrl_c() => r?,
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(windows)]
+    tokio::signal::ctrl_c().await?;
+    println!("stopping");
+    Ok(())
 }
 
 fn site_and_channel(args: &[String]) -> Result<(redeem::Site, String)> {

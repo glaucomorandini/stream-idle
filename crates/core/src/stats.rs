@@ -1,9 +1,8 @@
 //! Points history: `~/.local/state/stream-idle/points.csv`, one row per
 //! balance change or bonus claim. Rotated to `points.csv.1` past 5 MB.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::Write as _;
-use std::os::unix::fs::OpenOptionsExt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -24,10 +23,12 @@ impl PointsLog {
             fs::rename(&path, dir.join("points.csv.1")).context("cannot rotate points.csv")?;
         }
         let new = !path.exists();
-        let mut file = OpenOptions::new()
+        let mut options = File::options();
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options
             .create(true)
             .append(true)
-            .mode(0o600)
             .open(&path)
             .with_context(|| format!("cannot open {}", path.display()))?;
         if new {

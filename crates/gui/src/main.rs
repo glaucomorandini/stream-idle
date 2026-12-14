@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 //! stream-idle: the window for the stream-idled daemon. Edit the Twitch and
 //! Kick channel lists, mode and slots, see what is being watched, and log in.
 //!

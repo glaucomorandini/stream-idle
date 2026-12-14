@@ -1,64 +1,33 @@
-//! Control socket server: status, reload, credentials-changed.
+//! Control channel server for status, configuration and credential changes.
 
-use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
 use stream_idle_core::config::{self, Config};
-use stream_idle_core::ipc::{self, Request, Response};
+use stream_idle_core::ipc::{Request, Response};
 use stream_idle_core::usage;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::watch;
 
 use crate::shared::Shared;
 
-/// Binds the socket; fails if another daemon already answers on it.
-pub fn bind() -> Result<UnixListener> {
-    let path = ipc::socket_path()?;
-    // Under systemd, RuntimeDirectory= creates it; otherwise create it here.
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-    }
-    if path.exists() {
-        if std::os::unix::net::UnixStream::connect(&path).is_ok() {
-            bail!(
-                "another stream-idled is already running ({})",
-                path.display()
-            );
-        }
-        fs::remove_file(&path)
-            .with_context(|| format!("cannot remove stale {}", path.display()))?;
-    }
-    let listener =
-        UnixListener::bind(&path).with_context(|| format!("cannot bind {}", path.display()))?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-    Ok(listener)
-}
-
-pub fn cleanup() {
-    if let Ok(path) = ipc::socket_path() {
-        let _ = fs::remove_file(path);
-    }
-}
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+pub use unix::{Listener, bind, cleanup};
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::{Listener, bind};
 
 pub async fn serve(
-    listener: UnixListener,
+    mut listener: Listener,
     shared: Arc<Shared>,
     cfg_tx: watch::Sender<Arc<Config>>,
-) {
-    let my_uid = fs::metadata("/proc/self").map(|m| m.uid()).ok();
+) -> Result<()> {
     loop {
-        let Ok((stream, _)) = listener.accept().await else {
-            continue;
-        };
-        // Only this user may talk to the daemon (the socket is 0600 as well).
-        if stream.peer_cred().ok().map(|c| c.uid()) != my_uid {
-            continue;
-        }
+        let stream = listener.accept().await?;
         let handled =
             tokio::time::timeout(Duration::from_secs(5), handle(stream, &shared, &cfg_tx)).await;
         if let Ok(Err(e)) = handled {
@@ -68,11 +37,11 @@ pub async fn serve(
 }
 
 async fn handle(
-    stream: UnixStream,
+    stream: impl AsyncRead + AsyncWrite + Unpin,
     shared: &Shared,
     cfg_tx: &watch::Sender<Arc<Config>>,
 ) -> Result<()> {
-    let (read, mut write) = stream.into_split();
+    let (read, mut write) = tokio::io::split(stream);
     let mut line = String::new();
     BufReader::new(read.take(4096)).read_line(&mut line).await?;
     let resp = match serde_json::from_str::<Request>(&line) {

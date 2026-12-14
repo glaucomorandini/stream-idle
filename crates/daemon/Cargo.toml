@@ -16,3 +16,6 @@ serde_json.workspace = true
 stream-idle-core.workspace = true
 tokio.workspace = true
 zeroize.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Security_Authorization"] }
