@@ -4,17 +4,34 @@ stream-idle runs a per-user daemon that collects Twitch and Kick channel points.
 
 ## Windows x64
 
-Extract the Windows ZIP, open PowerShell in the extracted folder, and run
+### Requirements
 
-```powershell
-.\install.ps1
-```
+- 64-bit Windows 10 or 11. Administrator rights are not needed: the app installs for your account only.
+- The Microsoft Edge WebView2 Runtime, for the Kick login window. Windows 11 already includes it. On Windows 10, look for **Microsoft Edge WebView2 Runtime** in **Settings > Apps**. If it is missing, [download WebView2](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) and install the Evergreen Runtime.
 
-Open **stream-idle** from Start. The installer starts the daemon immediately and creates a Startup shortcut for future sign-ins. The embedded Kick login uses the Microsoft Edge WebView2 Evergreen Runtime. [Download WebView2](https://developer.microsoft.com/en-us/microsoft-edge/webview2/).
+### Install step by step
 
-For a portable session, run `.\stream-idled.exe run` in PowerShell and open `stream-idle.exe` from the same extracted folder. Ctrl+C stops the foreground daemon.
+1. Download [`dist/stream-idle-windows-x64.zip`](dist/stream-idle-windows-x64.zip). On GitHub, open the file and click **Download raw file**.
+2. Unblock the ZIP. Right-click it, choose **Properties**, tick **Unblock** at the bottom of the **General** tab, and click **OK**. If there is no **Unblock** box, skip this step. Without it, Windows blocks the install script and SmartScreen warns you each time the app starts.
+3. Right-click the ZIP, choose **Extract All…**, and click **Extract**. Keep the extracted folder: it holds `uninstall.ps1`.
+4. Open PowerShell in the extracted folder.
+   - Windows 11: right-click an empty spot in the folder and choose **Open in Terminal**.
+   - Windows 10: hold Shift, right-click an empty spot in the folder, and choose **Open PowerShell window here**.
+5. Run the installer:
 
-Use these commands to check the installed daemon and apply a hand-edited config.
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\install.ps1
+   ```
+
+   `-ExecutionPolicy Bypass` lets this one script run without changing your system's script policy. When it finishes, it prints `Installed. Open stream-idle from Start. The daemon runs now and at sign-in.`
+6. Open **stream-idle** from the Start menu. Log in to Twitch and Kick, then choose your channels.
+7. Close the window when you are done. The daemon keeps collecting points in the background and starts again each time you sign in to Windows.
+
+The installer copies the app to `%LOCALAPPDATA%\Programs\stream-idle`, adds **stream-idle** to the Start menu, adds a `stream-idled` shortcut to your Startup folder, and starts the daemon.
+
+### Check the daemon
+
+Use these commands in PowerShell to check the installed daemon and to apply a hand-edited config.
 
 ```powershell
 $daemon = "$env:LOCALAPPDATA\Programs\stream-idle\stream-idled.exe"
@@ -22,7 +39,35 @@ $daemon = "$env:LOCALAPPDATA\Programs\stream-idle\stream-idled.exe"
 & $daemon reload
 ```
 
-Windows stores the config at `%APPDATA%\stream-idle\config.toml`, points history at `%LOCALAPPDATA%\stream-idle\points.csv`, and logins in Credential Manager. To uninstall, close the window and run `.\uninstall.ps1` from the extracted folder. To remove saved logins too, log out before uninstalling.
+Windows stores the config at `%APPDATA%\stream-idle\config.toml`, points history at `%LOCALAPPDATA%\stream-idle\points.csv`, and logins in Credential Manager.
+
+### Update
+
+Close the stream-idle window. Then repeat steps 1 to 5 with the new ZIP. The installer stops the old daemon and replaces the executables. Your config, points history and logins are kept.
+
+### Uninstall
+
+1. To remove your saved logins too, log out of Twitch and Kick in the app first.
+2. Close the stream-idle window.
+3. Open PowerShell in the extracted folder and run:
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
+   ```
+
+This removes the app, the daemon and both shortcuts. It keeps your config and points history. To remove those as well, delete the `%APPDATA%\stream-idle` and `%LOCALAPPDATA%\stream-idle` folders.
+
+### Troubleshooting
+
+- `running scripts is disabled on this system`: you ran `.\install.ps1` directly. Use the full command from step 5.
+- **Windows protected your PC** when the app opens: click **More info**, then **Run anyway**. To avoid this, unblock the ZIP (step 2) before you extract it, then reinstall.
+- `Close the stream-idle window before reinstalling.`: close the app window and run the installer again.
+- `Daemon exited during startup.`: run `& "$env:LOCALAPPDATA\Programs\stream-idle\stream-idled.exe" run` to see the error.
+- The Kick login window stays blank or does not open: install the WebView2 Runtime (see Requirements).
+
+### Run without installing
+
+For a portable session, open PowerShell in the extracted folder and run `.\stream-idled.exe run`. Then open `stream-idle.exe` from the same folder. Press Ctrl+C in PowerShell to stop the daemon.
 
 ### Build from source on Windows
 
