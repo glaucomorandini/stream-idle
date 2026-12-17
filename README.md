@@ -11,7 +11,7 @@ stream-idle runs a per-user daemon that collects Twitch and Kick channel points.
 
 ### Install step by step
 
-1. Download [`dist/stream-idle-windows-x64.zip`](dist/stream-idle-windows-x64.zip). On GitHub, open the file and click **Download raw file**.
+1. [Download stream-idle-windows-x64.zip](https://github.com/glaucomorandini/stream-idle/raw/main/dist/stream-idle-windows-x64.zip). The download starts as soon as you click the link.
 2. Unblock the ZIP. Right-click it, choose **Properties**, tick **Unblock** at the bottom of the **General** tab, and click **OK**. If there is no **Unblock** box, skip this step. Without it, Windows blocks the install script and SmartScreen warns you each time the app starts.
 3. Right-click the ZIP, choose **Extract All…**, and click **Extract**. Keep the extracted folder: it holds `uninstall.ps1`.
 4. Open PowerShell in the extracted folder.
@@ -24,8 +24,12 @@ stream-idle runs a per-user daemon that collects Twitch and Kick channel points.
    ```
 
    `-ExecutionPolicy Bypass` lets this one script run without changing your system's script policy. When it finishes, it prints `Installed. Open stream-idle from Start. The daemon runs now and at sign-in.`
-6. Open **stream-idle** from the Start menu. Log in to Twitch and Kick, then choose your channels.
-7. Close the window when you are done. The daemon keeps collecting points in the background and starts again each time you sign in to Windows.
+6. Open **stream-idle** from the Start menu. The window has a Twitch column and a Kick column.
+7. Log in to Twitch. In the Twitch column, click **Log in**. Your browser opens the Twitch activation page. If it does not, click **Open page**. Sign in to Twitch, enter or confirm the code that the app shows, and approve access.
+8. Log in to Kick. In the Kick column, click **Log in** and sign in to Kick in the window that opens. If that window does not work, click **Paste token** and follow the instructions under it.
+9. Under **Channels**, type the channels to watch, one per line. You can type names or paste channel links.
+10. Click **Save and apply** at the bottom of the window. Changes are not saved until you click it.
+11. Close the window when you are done. The daemon keeps collecting points in the background and starts again each time you sign in to Windows.
 
 The installer copies the app to `%LOCALAPPDATA%\Programs\stream-idle`, adds **stream-idle** to the Start menu, adds a `stream-idled` shortcut to your Startup folder, and starts the daemon.
 
