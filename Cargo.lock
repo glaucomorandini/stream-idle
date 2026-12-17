@@ -4302,6 +4302,7 @@ dependencies = [
  "anyhow",
  "base64",
  "futures-util",
+ "getrandom 0.4.4",
  "keyring",
  "reqwest",
  "rustls",

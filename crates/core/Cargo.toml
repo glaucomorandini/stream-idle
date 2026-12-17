@@ -9,6 +9,7 @@ publish = false
 anyhow.workspace = true
 base64.workspace = true
 futures-util.workspace = true
+getrandom = "0.4.4"
 keyring.workspace = true
 reqwest.workspace = true
 rustls.workspace = true

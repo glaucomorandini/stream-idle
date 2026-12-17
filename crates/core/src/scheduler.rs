@@ -16,16 +16,11 @@ pub struct Rng(u64);
 
 impl Rng {
     pub fn from_entropy() -> Self {
-        use std::io::Read;
-        let mut buf = [0u8; 8];
-        let seed = std::fs::File::open("/dev/urandom")
-            .and_then(|mut f| f.read_exact(&mut buf))
-            .map(|()| u64::from_le_bytes(buf))
-            .unwrap_or_else(|_| {
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0x9e37_79b9_7f4a_7c15, |d| d.as_nanos() as u64)
-            });
+        let seed = getrandom::u64().unwrap_or_else(|_| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0x9e37_79b9_7f4a_7c15, |d| d.as_nanos() as u64)
+        });
         Self::new(seed)
     }
 

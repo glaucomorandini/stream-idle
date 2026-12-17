@@ -99,7 +99,6 @@ pub fn pokeidle(raw: Vec<RawReward>) -> Vec<Reward> {
 /// A transaction id like the web players send: 10 time characters then 16
 /// random ones, in Crockford base32 (a ULID).
 pub fn transaction_id() -> String {
-    use std::io::Read;
     const ABC: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
     let mut t = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -110,7 +109,7 @@ pub fn transaction_id() -> String {
         t /= 32;
     }
     let mut rnd = [0u8; 16];
-    let _ = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut rnd));
+    let _ = getrandom::fill(&mut rnd);
     let mut id: String = time.iter().map(|&b| b as char).collect();
     id.extend(rnd.iter().map(|b| ABC[(b % 32) as usize] as char));
     id

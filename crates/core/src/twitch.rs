@@ -66,11 +66,10 @@ pub fn http_client() -> Result<Client> {
         .context("cannot build the HTTP client")
 }
 
-/// 32 random hex chars from the kernel RNG.
+/// 32 random hex chars from the OS RNG.
 fn random_hex32() -> Result<String> {
-    use std::io::Read;
     let mut buf = [0u8; 16];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut buf)?;
+    getrandom::fill(&mut buf).map_err(|e| anyhow::anyhow!("cannot read the OS RNG: {e}"))?;
     Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
