@@ -12,8 +12,6 @@ use serde::{Deserialize, Serialize};
 
 /// More slots than this is almost certainly a typo.
 pub const MAX_SLOTS: usize = 10;
-/// Twitch and Kick pay points on at most this many channels at once per account (measured).
-pub const PAYING_SLOTS: usize = 2;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -44,7 +42,7 @@ impl Default for PlatformConfig {
             enabled: true,
             channels: Vec::new(),
             mode: Mode::Auto,
-            slots: PAYING_SLOTS,
+            slots: 2,
             manual: Vec::new(),
             auto_follow: false,
         }
@@ -60,9 +58,6 @@ pub struct Config {
 
 pub const TEMPLATE: &str = r#"# stream-idle configuration. No secrets here: logins live in the OS keyring.
 # After editing, run `stream-idled reload`.
-#
-# Twitch and Kick pay points on only 2 channels at once per account, and a
-# browser tab watching on the same account takes one of those 2.
 #
 # auto_follow (Twitch only): follow the listed channels you do not follow yet,
 # one per minute, with go-live notifications off; it never unfollows. Kick

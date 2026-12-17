@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, anyhow};
 use eframe::egui::{self, Color32, RichText};
-use stream_idle_core::config::{self, Config, MAX_SLOTS, Mode, PAYING_SLOTS, PlatformConfig};
+use stream_idle_core::config::{self, Config, MAX_SLOTS, Mode, PlatformConfig};
 use stream_idle_core::ipc::{self, PlatformStatus, Request};
 use stream_idle_core::redeem::Site;
 use stream_idle_core::rewards::{Bonus, Reward};
@@ -247,9 +247,6 @@ impl App {
         ui.horizontal(|ui| {
             ui.label("Slots:");
             ui.add(egui::DragValue::new(&mut edit.slots).range(1..=MAX_SLOTS));
-            if edit.slots > PAYING_SLOTS {
-                ui.colored_label(AMBER, format!("only {PAYING_SLOTS} earn points at once"));
-            }
         });
         if edit.mode == Mode::Manual {
             let channels = edit.channel_list();
