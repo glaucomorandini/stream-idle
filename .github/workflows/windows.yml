@@ -30,6 +30,47 @@ jobs:
           New-Item -ItemType Directory -Path target/package
           Copy-Item target/x86_64-pc-windows-msvc/release/stream-idle*.exe target/package
           Copy-Item contrib/install.ps1, contrib/uninstall.ps1, README.md target/package
+      - name: Build the installer
+        shell: powershell
+        run: |
+          choco install innosetup --no-progress -y
+          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup install failed.' }
+          $iscc = Get-ChildItem 'C:\Program Files*\Inno Setup*\ISCC.exe' | Select-Object -First 1
+          if (-not $iscc) { throw 'ISCC.exe not found.' }
+          & $iscc.FullName "/DBin=$PWD\target\package" "/O$PWD\target\package" contrib\stream-idle.iss
+          if ($LASTEXITCODE -ne 0) { throw 'Installer build failed.' }
+      - name: Exercise the installer
+        shell: powershell
+        run: |
+          $bin = "$env:LOCALAPPDATA\Programs\stream-idle"
+          $startup = Join-Path ([Environment]::GetFolderPath('Startup')) 'stream-idled.lnk'
+          $menu = Join-Path ([Environment]::GetFolderPath('Programs')) 'stream-idle.lnk'
+          $quiet = '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+          # WaitForExit, not -Wait: -Wait also waits for the daemon that setup starts.
+          $setup = Start-Process target\package\stream-idle-setup-x64.exe -ArgumentList $quiet -PassThru
+          $setup.WaitForExit()
+          if ($setup.ExitCode -ne 0) { throw "Setup exited with $($setup.ExitCode)." }
+          if (-not (Test-Path $startup)) { throw 'Startup shortcut missing.' }
+          if (-not (Test-Path $menu)) { throw 'Start menu shortcut missing.' }
+          $ok = $false
+          $ErrorActionPreference = 'Continue'
+          foreach ($i in 1..15) {
+            & "$bin\stream-idled.exe" status
+            if ($LASTEXITCODE -eq 0) { $ok = $true; break }
+            Start-Sleep -Seconds 1
+          }
+          $ErrorActionPreference = 'Stop'
+          if (-not $ok) { throw 'The daemon started by setup does not answer.' }
+          $uninstall = Start-Process "$bin\unins000.exe" -ArgumentList $quiet -PassThru
+          $uninstall.WaitForExit()
+          if ($uninstall.ExitCode -ne 0) { throw "Uninstall exited with $($uninstall.ExitCode)." }
+          foreach ($i in 1..30) {
+            if (-not (Test-Path "$bin\stream-idled.exe")) { break }
+            Start-Sleep -Seconds 1
+          }
+          if (Test-Path "$bin\stream-idled.exe") { throw 'Uninstall left the daemon behind.' }
+          if (Test-Path $startup) { throw 'Uninstall left the Startup shortcut.' }
+          if (Test-Path $menu) { throw 'Uninstall left the Start menu shortcut.' }
       - uses: actions/upload-artifact@v4
         with:
           name: stream-idle-windows-x64
