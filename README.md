@@ -51,6 +51,7 @@ This removes the app, the daemon and both shortcuts. It keeps your config and po
 
 - **Windows protected your PC** when setup opens: click **More info**, then **Run anyway**.
 - The Kick login window stays blank or does not open: install the WebView2 Runtime (see Requirements).
+- The app window does not open: a message shows the error, and `%LOCALAPPDATA%\stream-idle\gui-error.log` keeps it. The window also opens on a VDI or remote desktop without a GPU, but it draws more slowly there.
 - Points stop growing: run `& "$env:LOCALAPPDATA\Programs\stream-idle\stream-idled.exe" status` in PowerShell. If the daemon is not running, sign out of Windows and back in, or run setup again.
 
 ### ZIP and PowerShell install

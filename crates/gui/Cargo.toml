@@ -11,12 +11,21 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
-eframe = { version = "0.38.0", default-features = false, features = ["glow", "wayland", "x11", "default_fonts", "clipboard"] }
 stream-idle-core.workspace = true
 tao = "0.38.0"
 tokio.workspace = true
 wry = "0.58.2"
 zeroize.workspace = true
 
+[target.'cfg(not(windows))'.dependencies]
+eframe = { version = "0.38.0", default-features = false, features = ["glow", "wayland", "x11", "default_fonts", "clipboard"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 webkit2gtk = { version = "3.1", features = ["v2_38"] }
+
+# wgpu, not glow, on Windows: a VDI or remote desktop without a GPU offers only
+# OpenGL 1.1 and glow cannot start there, while wgpu falls back to Direct3D 12
+# on the WARP software renderer.
+[target.'cfg(windows)'.dependencies]
+eframe = { version = "0.38.0", default-features = false, features = ["wgpu", "default_fonts", "clipboard"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }

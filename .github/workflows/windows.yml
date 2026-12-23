@@ -22,6 +22,19 @@ jobs:
             if (-not (Test-Path "$env:LOCALAPPDATA\stream-idle\points.csv")) {
               throw 'Points history was not created.'
             }
+            # The runner has no GPU, like a VDI: the window must open on it.
+            Get-CimInstance Win32_VideoController | ForEach-Object { "Video adapter: $($_.Name)" }
+            $log = "$env:LOCALAPPDATA\stream-idle\gui-error.log"
+            Remove-Item $log -ErrorAction SilentlyContinue
+            $window = Start-Process "$env:LOCALAPPDATA\Programs\stream-idle\stream-idle.exe" -PassThru
+            try {
+              Start-Sleep -Seconds 15
+              # On a startup error the window waits on a message box, so check the log first.
+              if (Test-Path $log) { throw "The window did not open: $(Get-Content -Raw $log)" }
+              if ($window.HasExited) { throw "The window exited with code $($window.ExitCode)." }
+            } finally {
+              if (-not $window.HasExited) { $window.Kill(); $window.WaitForExit() }
+            }
           } finally {
             .\contrib\uninstall.ps1
           }

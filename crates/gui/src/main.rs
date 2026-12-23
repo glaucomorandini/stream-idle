@@ -7,6 +7,8 @@
 //! process for the Kick login, so the embedded browser lives (and dies) apart.
 
 mod app;
+#[cfg(windows)]
+mod fatal;
 mod kick_window;
 mod work;
 
@@ -15,7 +17,17 @@ use anyhow::anyhow;
 fn main() {
     stream_idle_core::init_tls();
     let result = match std::env::args().nth(1).as_deref() {
-        None => app::run(),
+        None => {
+            // The Kick login child is left out: the window shows its errors.
+            #[cfg(windows)]
+            fatal::install_panic_hook();
+            let result = app::run();
+            #[cfg(windows)]
+            if let Err(e) = &result {
+                fatal::report(&format!("{e:#}"));
+            }
+            result
+        }
         Some("kick-login-window") => kick_window::run(),
         Some(other) => Err(anyhow!("unknown argument: {other}")),
     };
