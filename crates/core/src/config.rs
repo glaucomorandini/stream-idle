@@ -122,6 +122,8 @@ const HEADER: &str = r#"# stream-idle configuration. No secrets here: logins liv
 # logins, channel lists, mode and slots.
 #   id     fixed name of the account (a-z, 0-9 and -). Its logins are saved in
 #          the keyring under this name: changing it logs the account out.
+#          Log in from the window, or with
+#          `stream-idled twitch-login --account ID` / `kick-login --account ID`.
 #   label  the name the window shows.
 #
 # Per platform:

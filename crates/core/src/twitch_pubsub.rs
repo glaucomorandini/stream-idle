@@ -29,7 +29,12 @@ pub struct Raid {
 
 /// Runs until `topics` is closed. `topics` holds the channel ids to follow;
 /// raids are sent to `raids`.
-pub async fn run(mut topics: watch::Receiver<Vec<String>>, raids: mpsc::Sender<Raid>) {
+/// `tag` prefixes the log lines, e.g. `twitch[main]`.
+pub async fn run(
+    tag: String,
+    mut topics: watch::Receiver<Vec<String>>,
+    raids: mpsc::Sender<Raid>,
+) {
     let mut backoff = Duration::from_secs(2);
     loop {
         // Idle without a socket while nothing is watched.
@@ -39,14 +44,14 @@ pub async fn run(mut topics: watch::Receiver<Vec<String>>, raids: mpsc::Sender<R
             }
         }
         let started = Instant::now();
-        match session(&mut topics, &raids).await {
+        match session(&tag, &mut topics, &raids).await {
             Ok(()) => return, // topics closed
             Err(e) => {
                 if started.elapsed() > Duration::from_secs(300) {
                     backoff = Duration::from_secs(2);
                 }
                 eprintln!(
-                    "twitch: raid listener: {e:#}; reconnecting in {}s",
+                    "{tag}: raid listener: {e:#}; reconnecting in {}s",
                     backoff.as_secs()
                 );
                 tokio::time::sleep(backoff).await;
@@ -67,6 +72,7 @@ fn listen(kind: &str, ids: &[String]) -> Message {
 
 /// One connection. `Ok` only when `topics` is closed.
 async fn session(
+    tag: &str,
     topics: &mut watch::Receiver<Vec<String>>,
     raids: &mpsc::Sender<Raid>,
 ) -> Result<()> {
@@ -107,7 +113,7 @@ async fn session(
                         Some("RECONNECT") => bail!("Twitch asked to reconnect"),
                         Some("RESPONSE") => {
                             if let Some(err) = v["error"].as_str().filter(|e| !e.is_empty()) {
-                                eprintln!("twitch: raid listener: Twitch refused the topics: {err}");
+                                eprintln!("{tag}: raid listener: Twitch refused the topics: {err}");
                             }
                         }
                         Some("MESSAGE") => {

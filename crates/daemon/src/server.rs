@@ -76,10 +76,12 @@ async fn handle(
                 }
             }
         },
-        Ok(Request::CredentialsChanged { .. }) => {
-            shared.twitch_creds.notify_one();
-            shared.kick_creds.notify_one();
-            println!("logins changed: reloading them");
+        Ok(Request::CredentialsChanged { account }) => {
+            shared.creds_changed(account.as_deref());
+            match &account {
+                Some(id) => println!("account {id}: logins changed: reloading them"),
+                None => println!("logins changed: reloading them"),
+            }
             Response {
                 ok: true,
                 ..Response::default()

@@ -18,6 +18,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::errors::LastError;
+use crate::kick_shared::KickShared;
 use crate::shared::Shared;
 
 const TICK: Duration = Duration::from_secs(60);
@@ -25,8 +26,6 @@ const TICK: Duration = Duration::from_secs(60);
 const FULL_REFRESH: Duration = Duration::from_secs(180);
 /// How long a "followed" answer is trusted.
 const FOLLOW_TTL: Duration = Duration::from_secs(3600);
-/// Gap between channels in a full round: Kick rate-limits bursts (HTTP 429).
-const PACE: Duration = Duration::from_secs(1);
 /// Pause after a 429 when Kick sends no Retry-After (clamped to 30 s..15 min).
 const RATE_LIMIT_PAUSE: Duration = Duration::from_secs(120);
 /// How long a channel's points settings are trusted.
@@ -51,14 +50,16 @@ struct Settings {
 struct Farm {
     /// Account id: whose logins and settings this farm uses.
     account: String,
+    /// Log prefix: `kick[<account>]`.
+    tag: String,
     shared: Arc<Shared>,
+    /// Live cache, pacing and rate-limit pause shared by all accounts.
+    kick_shared: Arc<KickShared>,
     points: Arc<Mutex<PointsLog>>,
     session: Option<Session>,
     blocked: bool,
     state: &'static str,
     errors: LastError,
-    /// Kick rate-limited us: no checks until then (the viewer sockets keep running).
-    paused_until: Option<Instant>,
     /// Channels Kick does not know.
     missing: Vec<String>,
     live: HashMap<String, Live>,
@@ -79,16 +80,19 @@ pub async fn run(
     shared: Arc<Shared>,
     mut cfg_rx: watch::Receiver<Arc<Config>>,
     points: Arc<Mutex<PointsLog>>,
+    kick_shared: Arc<KickShared>,
 ) {
+    let creds = shared.creds_notify(&account, Site::Kick);
     let mut farm = Farm {
+        tag: format!("kick[{account}]"),
         account,
         shared,
+        kick_shared,
         points,
         session: None,
         blocked: false,
         state: "starting",
         errors: LastError::default(),
-        paused_until: None,
         missing: Vec::new(),
         live: HashMap::new(),
         settings: HashMap::new(),
@@ -120,11 +124,20 @@ pub async fn run(
                 farm.last_full = None;
                 farm.missing.clear();
             }
-            () = farm.shared.kick_creds.notified() => {
+            () = creds.notified() => {
                 farm.stop("starting");
                 farm.session = None;
                 farm.blocked = false;
             }
+        }
+    }
+}
+
+impl Drop for Farm {
+    // Aborting the farm task does not stop the viewer sockets it spawned.
+    fn drop(&mut self) {
+        for (_, w) in self.watchers.drain() {
+            w.task.abort();
         }
     }
 }
@@ -142,7 +155,7 @@ impl Farm {
             }
             match login(&self.account).await {
                 Ok(Some(s)) => {
-                    println!("kick: logged in as {}", s.account);
+                    println!("{}: logged in as {}", self.tag, s.account);
                     self.session = Some(s);
                     self.last_full = None;
                 }
@@ -161,10 +174,13 @@ impl Farm {
                     .and_then(|r| r.retry_after)
                     .unwrap_or(RATE_LIMIT_PAUSE)
                     .clamp(Duration::from_secs(30), Duration::from_secs(900));
-                let msg = format!("{e:#}: checks paused for {}s", wait.as_secs());
-                eprintln!("kick: {msg}");
+                let msg = format!(
+                    "{e:#}: checks of every account paused for {}s",
+                    wait.as_secs()
+                );
+                eprintln!("{}: {msg}", self.tag);
                 self.errors.set(msg);
-                self.paused_until = Some(Instant::now() + wait);
+                self.kick_shared.pause(wait);
                 self.session = Some(s);
                 self.state = "farming";
             }
@@ -174,7 +190,7 @@ impl Farm {
 
     fn stop(&mut self, state: &'static str) {
         if self.state != state {
-            println!("kick: {state}");
+            println!("{}: {state}", self.tag);
         }
         self.state = state;
         self.slots.clear();
@@ -185,22 +201,21 @@ impl Farm {
 
     fn fail(&mut self, e: anyhow::Error) {
         if is_unauthorized(&e) {
-            eprintln!("kick: {e:#}: run `stream-idled kick-login`");
+            eprintln!("{}: {e:#}: run `stream-idled kick-login --account {}`", self.tag, self.account);
             self.session = None;
             self.blocked = true;
             self.stop("login expired");
         } else {
-            eprintln!("kick: {e:#}");
+            eprintln!("{}: {e:#}", self.tag);
             self.state = "error";
         }
         self.errors.set(format!("{e:#}"));
     }
 
     async fn farm(&mut self, s: &Session, cfg: &PlatformConfig) -> Result<()> {
-        if self.paused_until.is_some_and(|t| Instant::now() < t) {
+        if self.kick_shared.paused() {
             return Ok(());
         }
-        self.paused_until = None;
         let candidates = scheduler::candidates(cfg);
         let full = self.last_full.is_none_or(|t| t.elapsed() >= FULL_REFRESH);
         self.errors.begin_round(full);
@@ -214,11 +229,13 @@ impl Farm {
             self.slots.iter().flatten().cloned().collect()
         };
 
-        for (i, slug) in to_check.iter().enumerate() {
-            if full && i > 0 {
-                tokio::time::sleep(PACE).await;
+        for slug in &to_check {
+            self.kick_shared.pace().await;
+            if self.kick_shared.paused() {
+                // Another account hit the rate limit: stop here, keep the slots.
+                return Ok(());
             }
-            match s.kick.channel(slug).await {
+            match self.kick_shared.channel(&s.kick, slug).await {
                 Ok(Some(info)) => match info.live {
                     Some(live) => {
                         self.live.insert(slug.clone(), live);
@@ -228,7 +245,7 @@ impl Farm {
                     }
                 },
                 Ok(None) => {
-                    eprintln!("kick: channel {slug} does not exist: skipped");
+                    eprintln!("{}: channel {slug} does not exist: skipped", self.tag);
                     self.missing.push(slug.clone());
                     self.live.remove(slug);
                     continue;
@@ -243,7 +260,7 @@ impl Farm {
             {
                 let (points_enabled, interval) = s.kick.points_settings(slug).await;
                 if !points_enabled {
-                    eprintln!("kick: {slug} has channel points disabled: skipped");
+                    eprintln!("{}: {slug} has channel points disabled: skipped", self.tag);
                 }
                 self.settings.insert(
                     slug.clone(),
@@ -286,7 +303,7 @@ impl Farm {
                     (_, false, Mode::Auto) => "auto",
                 };
                 println!(
-                    "kick: slot {} -> {} ({why})",
+                    "{}: slot {} -> {} ({why})", self.tag,
                     i + 1,
                     ch.as_deref().unwrap_or("empty")
                 );
@@ -325,6 +342,7 @@ impl Farm {
                 .get(&slug)
                 .map_or(Duration::from_secs(120), |x| x.interval);
             let task = tokio::spawn(watch_loop(
+                self.tag.clone(),
                 s.kick.clone(),
                 slug.clone(),
                 live.clone(),
@@ -355,7 +373,7 @@ impl Farm {
                     .insert(slug.to_owned(), (followed, Instant::now()));
                 if !followed && was.is_none_or(|(f, _)| f) {
                     println!(
-                        "kick: {slug} is not followed: it earns no points until you follow it"
+                        "{}: {slug} is not followed: it earns no points until you follow it", self.tag
                     );
                 }
             }
@@ -381,7 +399,7 @@ impl Farm {
                 if delta > 0 {
                     self.earned += delta;
                 }
-                println!("kick: {slug}: {delta:+} ({balance})");
+                println!("{}: {slug}: {delta:+} ({balance})", self.tag);
                 self.log_row(slug, "balance", Some(balance), Some(delta));
             }
             Some(_) => {}
@@ -391,7 +409,7 @@ impl Farm {
     fn warn(&mut self, slug: &str, e: &anyhow::Error) {
         let msg = format!("{e:#}");
         if self.warned.get(slug) != Some(&msg) {
-            eprintln!("kick: {slug}: {msg}");
+            eprintln!("{}: {slug}: {msg}", self.tag);
             self.warned.insert(slug.to_owned(), msg.clone());
         }
         self.errors.set(format!("{slug}: {msg}"));
@@ -453,7 +471,7 @@ impl Farm {
 }
 
 /// Keeps reporting watch time for one stream, reconnecting with backoff.
-async fn watch_loop(kick: Kick, slug: String, live: Live, interval: Duration) {
+async fn watch_loop(tag: String, kick: Kick, slug: String, live: Live, interval: Duration) {
     let mut backoff = Duration::from_secs(5);
     loop {
         let started = Instant::now();
@@ -461,14 +479,14 @@ async fn watch_loop(kick: Kick, slug: String, live: Live, interval: Duration) {
             return;
         };
         if is_unauthorized(&e) {
-            eprintln!("kick: {slug}: viewer socket refused the login: stopped");
+            eprintln!("{}: {slug}: viewer socket refused the login: stopped", tag);
             return;
         }
         if started.elapsed() > Duration::from_secs(120) {
             backoff = Duration::from_secs(5);
         }
         eprintln!(
-            "kick: {slug}: {e:#}; reconnecting in {}s",
+            "{}: {slug}: {e:#}; reconnecting in {}s", tag,
             backoff.as_secs()
         );
         tokio::time::sleep(backoff).await;

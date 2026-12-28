@@ -18,25 +18,49 @@ struct State {
 
 pub struct Shared {
     state: Mutex<State>,
-    /// Fired when a login changed in the keyring.
-    pub twitch_creds: Notify,
-    pub kick_creds: Notify,
+    /// Per (account, platform): fired when that login changed in the keyring.
+    creds: Mutex<HashMap<(String, Site), Arc<Notify>>>,
     pub config_path: PathBuf,
+}
+
+/// A poisoned lock only means a panic elsewhere; the data is still usable.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 impl Shared {
     pub fn new(config_path: PathBuf) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(State::default()),
-            twitch_creds: Notify::new(),
-            kick_creds: Notify::new(),
+            creds: Mutex::new(HashMap::new()),
             config_path,
         })
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        // A poisoned lock only means a panic elsewhere; the status is still usable.
-        self.state.lock().unwrap_or_else(|p| p.into_inner())
+        lock(&self.state)
+    }
+
+    /// What a farm waits on to reload its login.
+    pub fn creds_notify(&self, account: &str, site: Site) -> Arc<Notify> {
+        lock(&self.creds)
+            .entry((account.to_owned(), site))
+            .or_default()
+            .clone()
+    }
+
+    /// Tells the farms of `account`, or of every account, to reload their logins.
+    pub fn creds_changed(&self, account: Option<&str>) {
+        for ((id, _), notify) in lock(&self.creds).iter() {
+            if account.is_none_or(|a| a == id) {
+                notify.notify_one();
+            }
+        }
+    }
+
+    /// Forgets a removed account's status.
+    pub fn forget(&self, account: &str) {
+        self.lock().platforms.retain(|(id, _), _| id != account);
     }
 
     /// The accounts of `cfg`, in its order and with its labels, as their farms

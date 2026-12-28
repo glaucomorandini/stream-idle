@@ -15,6 +15,7 @@ use stream_idle_core::twitch::{self, StreamInfo, Twitch};
 use stream_idle_core::twitch_pubsub::{self, Raid};
 use stream_idle_core::{is_unauthorized, secrets};
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::errors::LastError;
@@ -32,6 +33,8 @@ struct Session {
 struct Farm {
     /// Account id: whose logins and settings this farm uses.
     account: String,
+    /// Log prefix: `twitch[<account>]`.
+    tag: String,
     shared: Arc<Shared>,
     points: Arc<Mutex<PointsLog>>,
     session: Option<Session>,
@@ -48,6 +51,8 @@ struct Farm {
     last_full: Option<Instant>,
     rng: Rng,
     raid_topics: watch::Sender<Vec<String>>,
+    /// The raid listener, stopped with the farm.
+    pubsub: JoinHandle<()>,
     joined_raids: HashSet<String>,
     /// Last error printed per channel, so repeats are not logged every minute.
     warned: HashMap<String, String>,
@@ -63,12 +68,15 @@ pub async fn run(
     mut cfg_rx: watch::Receiver<Arc<Config>>,
     points: Arc<Mutex<PointsLog>>,
 ) {
+    let tag = format!("twitch[{account}]");
     let (topics_tx, topics_rx) = watch::channel(Vec::new());
     let (raid_tx, mut raid_rx) = mpsc::channel(8);
-    tokio::spawn(twitch_pubsub::run(topics_rx, raid_tx));
+    let pubsub = tokio::spawn(twitch_pubsub::run(tag.clone(), topics_rx, raid_tx));
+    let creds = shared.creds_notify(&account, Site::Twitch);
 
     let mut farm = Farm {
         account,
+        tag,
         shared,
         points,
         session: None,
@@ -83,6 +91,7 @@ pub async fn run(
         last_full: None,
         rng: Rng::from_entropy(),
         raid_topics: topics_tx,
+        pubsub,
         joined_raids: HashSet::new(),
         warned: HashMap::new(),
         follows: HashMap::new(),
@@ -107,7 +116,7 @@ pub async fn run(
                     farm.last_full = None;
                     break;
                 }
-                () = farm.shared.twitch_creds.notified() => {
+                () = creds.notified() => {
                     farm.session = None;
                     farm.blocked = false;
                     break;
@@ -115,6 +124,13 @@ pub async fn run(
                 Some(raid) = raid_rx.recv() => farm.on_raid(raid).await,
             }
         }
+    }
+}
+
+impl Drop for Farm {
+    // Aborting the farm task does not stop the tasks it spawned.
+    fn drop(&mut self) {
+        self.pubsub.abort();
     }
 }
 
@@ -131,7 +147,7 @@ impl Farm {
             }
             match login(&self.account).await {
                 Ok(Some(s)) => {
-                    println!("twitch: logged in as {}", s.account);
+                    println!("{}: logged in as {}", self.tag, s.account);
                     self.session = Some(s);
                     self.last_full = None;
                 }
@@ -153,7 +169,7 @@ impl Farm {
 
     fn stop(&mut self, state: &'static str) {
         if self.state != state {
-            println!("twitch: {state}");
+            println!("{}: {state}", self.tag);
         }
         self.state = state;
         self.slots.clear();
@@ -163,12 +179,12 @@ impl Farm {
 
     fn fail(&mut self, e: anyhow::Error) {
         if is_unauthorized(&e) {
-            eprintln!("twitch: {e:#}: run `stream-idled twitch-login`");
+            eprintln!("{}: {e:#}: run `stream-idled twitch-login --account {}`", self.tag, self.account);
             self.session = None;
             self.blocked = true;
             self.stop("login expired");
         } else {
-            eprintln!("twitch: {e:#}");
+            eprintln!("{}: {e:#}", self.tag);
             self.state = "error";
         }
         self.errors.set(format!("{e:#}"));
@@ -237,7 +253,7 @@ impl Farm {
                     (_, false, Mode::Auto) => "auto",
                 };
                 println!(
-                    "twitch: slot {} -> {} ({why})",
+                    "{}: slot {} -> {} ({why})", self.tag,
                     i + 1,
                     ch.as_deref().unwrap_or("empty")
                 );
@@ -297,7 +313,7 @@ impl Farm {
         };
         match s.tw.follow(&id).await {
             Ok(()) => {
-                println!("twitch: followed {login} (auto follow, notifications off)");
+                println!("{}: followed {login} (auto follow, notifications off)", self.tag);
                 self.follows.insert(login.clone(), true);
                 self.log_row(&login, "follow", None, None);
             }
@@ -318,7 +334,7 @@ impl Farm {
         match s.tw.channel_id(login).await {
             Ok(id) => {
                 if id.is_none() {
-                    eprintln!("twitch: channel {login} does not exist: skipped");
+                    eprintln!("{}: channel {login} does not exist: skipped", self.tag);
                 }
                 self.ids.insert(login.to_owned(), id.clone());
                 Ok(id)
@@ -345,7 +361,7 @@ impl Farm {
         if let Some(claim) = p.claim_id {
             match s.tw.claim_bonus(id, &claim).await {
                 Ok(()) => {
-                    println!("twitch: {login}: bonus chest claimed");
+                    println!("{}: {login}: bonus chest claimed", self.tag);
                     self.log_row(login, "claim", None, None);
                 }
                 Err(e) if is_unauthorized(&e) => return Err(e),
@@ -363,7 +379,7 @@ impl Farm {
                 if delta > 0 {
                     self.earned += delta;
                 }
-                println!("twitch: {login}: {delta:+} ({balance})");
+                println!("{}: {login}: {delta:+} ({balance})", self.tag);
                 self.log_row(login, "balance", Some(balance), Some(delta));
             }
             Some(_) => {}
@@ -389,12 +405,12 @@ impl Farm {
         match s.tw.join_raid(&raid.id).await {
             Ok(()) => {
                 println!(
-                    "twitch: joined the raid from {from} to {}",
+                    "{}: joined the raid from {from} to {}", self.tag,
                     raid.target_login
                 );
                 self.log_row(&from, "raid", None, None);
             }
-            Err(e) => eprintln!("twitch: joining the raid from {from} failed: {e:#}"),
+            Err(e) => eprintln!("{}: joining the raid from {from} failed: {e:#}", self.tag),
         }
     }
 
@@ -402,7 +418,7 @@ impl Farm {
     fn warn(&mut self, login: &str, e: &anyhow::Error) {
         let msg = format!("{e:#}");
         if self.warned.get(login) != Some(&msg) {
-            eprintln!("twitch: {login}: {msg}");
+            eprintln!("{}: {login}: {msg}", self.tag);
             self.warned.insert(login.to_owned(), msg.clone());
         }
         self.errors.set(format!("{login}: {msg}"));
