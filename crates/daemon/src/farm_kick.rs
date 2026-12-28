@@ -9,6 +9,7 @@ use anyhow::Result;
 use stream_idle_core::config::{Config, Mode, PlatformConfig};
 use stream_idle_core::ipc::{PlatformStatus, SlotStatus};
 use stream_idle_core::kick::{Kick, Live};
+use stream_idle_core::redeem::Site;
 use stream_idle_core::scheduler::{self, Rng};
 use stream_idle_core::stats::PointsLog;
 use stream_idle_core::{Unauthorized, is_unauthorized, rate_limited, secrets};
@@ -48,6 +49,8 @@ struct Settings {
 }
 
 struct Farm {
+    /// Account id: whose logins and settings this farm uses.
+    account: String,
     shared: Arc<Shared>,
     points: Arc<Mutex<PointsLog>>,
     session: Option<Session>,
@@ -72,11 +75,13 @@ struct Farm {
 }
 
 pub async fn run(
+    account: String,
     shared: Arc<Shared>,
     mut cfg_rx: watch::Receiver<Arc<Config>>,
     points: Arc<Mutex<PointsLog>>,
 ) {
     let mut farm = Farm {
+        account,
         shared,
         points,
         session: None,
@@ -97,7 +102,10 @@ pub async fn run(
         follows: HashMap::new(),
     };
     loop {
-        let cfg = cfg_rx.borrow_and_update().kick.clone();
+        let cfg = cfg_rx
+            .borrow_and_update()
+            .account(&farm.account)
+            .map_or_else(PlatformConfig::off, |a| a.kick.clone());
         farm.round(&cfg).await;
         farm.publish(&cfg);
 
@@ -132,7 +140,7 @@ impl Farm {
                 self.stop("login expired");
                 return;
             }
-            match login().await {
+            match login(&self.account).await {
                 Ok(Some(s)) => {
                     println!("kick: logged in as {}", s.account);
                     self.session = Some(s);
@@ -400,13 +408,13 @@ impl Farm {
 
     fn log_row(&self, slug: &str, event: &str, balance: Option<i64>, delta: Option<i64>) {
         if let Ok(mut log) = self.points.lock() {
-            log.row("kick", slug, event, balance, delta);
+            log.row("kick", &self.account, slug, event, balance, delta);
         }
     }
 
     fn publish(&self, cfg: &PlatformConfig) {
         let candidates = scheduler::candidates(cfg);
-        self.shared.set_kick(PlatformStatus {
+        let status = PlatformStatus {
             enabled: cfg.enabled,
             account: self.session.as_ref().map(|s| s.account.clone()),
             state: self.state.into(),
@@ -439,7 +447,8 @@ impl Farm {
                 .filter(|c| matches!(self.follows.get(*c), Some((false, _))))
                 .cloned()
                 .collect(),
-        });
+        };
+        self.shared.set_platform(&self.account, Site::Kick, status);
     }
 }
 
@@ -468,8 +477,11 @@ async fn watch_loop(kick: Kick, slug: String, live: Live, interval: Duration) {
 }
 
 /// `None` when no Kick login is saved.
-async fn login() -> Result<Option<Session>> {
-    let token = tokio::task::spawn_blocking(secrets::load_kick).await??;
+async fn login(account: &str) -> Result<Option<Session>> {
+    let token = {
+        let account = account.to_owned();
+        tokio::task::spawn_blocking(move || secrets::load_kick(&account)).await??
+    };
     let Some(token) = token else { return Ok(None) };
     let kick = Kick::new(&token)?;
     // Kick answers a dead session with 200 {} instead of 401.

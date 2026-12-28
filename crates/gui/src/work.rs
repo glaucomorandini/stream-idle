@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use eframe::egui;
+use stream_idle_core::config::MAIN_ACCOUNT;
 use stream_idle_core::ipc::{self, Request, Status};
 use stream_idle_core::redeem::{self, ChannelRewards, Site};
 use stream_idle_core::rewards::Reward;
@@ -135,7 +136,19 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
 
 /// Tells the running daemon to reload the logins; quiet if it is not running.
 fn notify_daemon() {
-    let _ = ipc::send(&Request::CredentialsChanged);
+    let _ = ipc::send(&Request::CredentialsChanged {
+        account: Some(MAIN_ACCOUNT.into()),
+    });
+}
+
+/// Moves the logins of the single-account versions to the account `main`,
+/// in the background (the keyring can block).
+pub fn migrate_logins() {
+    thread::spawn(|| {
+        if let Err(e) = secrets::migrate_legacy() {
+            eprintln!("warning: {e:#}");
+        }
+    });
 }
 
 pub use login::open_url;
@@ -154,7 +167,7 @@ pub fn twitch_login(ctx: &egui::Context, job: &Shared<Job>, refresh: &Sender<()>
             let id = twitch::validate(&http, &creds.access_token).await?;
             anyhow::Ok((creds, id.login))
         })?;
-        secrets::save_twitch(&creds)?;
+        secrets::save_twitch(MAIN_ACCOUNT, &creds)?;
         notify_daemon();
         Ok(format!("Logged in to Twitch as {account}."))
     });
@@ -162,12 +175,12 @@ pub fn twitch_login(ctx: &egui::Context, job: &Shared<Job>, refresh: &Sender<()>
 
 pub fn twitch_logout(ctx: &egui::Context, job: &Shared<Job>, refresh: &Sender<()>) {
     spawn_job(ctx, job, refresh, "Logging out of Twitch…", |_| {
-        let Some(creds) = secrets::load_twitch()? else {
+        let Some(creds) = secrets::load_twitch(MAIN_ACCOUNT)? else {
             return Ok("Not logged in to Twitch.".into());
         };
         let revoked = runtime()?
             .block_on(async { twitch::revoke(&twitch::http_client()?, &creds.access_token).await });
-        secrets::delete_twitch()?;
+        secrets::delete_twitch(MAIN_ACCOUNT)?;
         notify_daemon();
         Ok(match revoked {
             Ok(()) => "Logged out of Twitch: token revoked and deleted.".into(),
@@ -248,7 +261,7 @@ pub fn kick_paste(
                     login::describe_token(&token)
                 ));
             };
-            secrets::save_kick(&token)?;
+            secrets::save_kick(MAIN_ACCOUNT, &token)?;
             notify_daemon();
             Ok(format!("Logged in to Kick as {account}."))
         },
@@ -257,7 +270,7 @@ pub fn kick_paste(
 
 pub fn kick_logout(ctx: &egui::Context, job: &Shared<Job>, refresh: &Sender<()>) {
     spawn_job(ctx, job, refresh, "Logging out of Kick…", |_| {
-        secrets::delete_kick()?;
+        secrets::delete_kick(MAIN_ACCOUNT)?;
         notify_daemon();
         Ok("Logged out of Kick: token deleted.".into())
     });
@@ -299,7 +312,7 @@ fn update_dialog(
 }
 
 fn read_rewards(site: Site, channel: &str) -> Result<ChannelRewards> {
-    let creds = redeem::load_creds(site)?;
+    let creds = redeem::load_creds(site, MAIN_ACCOUNT)?;
     runtime()?.block_on(redeem::list(&creds, channel))
 }
 
@@ -343,7 +356,7 @@ pub fn redeem_reward(
     update_dialog(slot, site, &channel, |d| d.step = RedeemStep::Working);
     let (ctx, slot, refresh) = (ctx.clone(), slot.clone(), refresh.clone());
     thread::spawn(move || {
-        let result = redeem::load_creds(site)
+        let result = redeem::load_creds(site, MAIN_ACCOUNT)
             .and_then(|creds| runtime()?.block_on(redeem::redeem(&creds, &channel, &reward.id)));
         let fresh = read_rewards(site, &channel).ok();
         update_dialog(&slot, site, &channel, |d| {

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use stream_idle_core::ipc::{self, Request};
+use stream_idle_core::config::MAIN_ACCOUNT;
 use stream_idle_core::{login, secrets};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, StartCause, WindowEvent};
@@ -41,8 +42,10 @@ pub fn run() -> Result<()> {
     let Some((token, account)) = rt.block_on(login::kick_accept(&token))? else {
         bail!("Kick did not accept the session from the login window.");
     };
-    secrets::save_kick(&token)?;
-    let _ = ipc::send(&Request::CredentialsChanged);
+    secrets::save_kick(MAIN_ACCOUNT, &token)?;
+    let _ = ipc::send(&Request::CredentialsChanged {
+        account: Some(MAIN_ACCOUNT.into()),
+    });
     println!("Logged in to Kick as {account}.");
     Ok(())
 }

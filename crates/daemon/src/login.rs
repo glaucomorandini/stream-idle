@@ -4,14 +4,16 @@
 use anyhow::{Result, anyhow, bail};
 use stream_idle_core::ipc::{self, Request};
 use stream_idle_core::login::{self, clean_pasted_token, describe_token};
+use stream_idle_core::config::MAIN_ACCOUNT;
 use stream_idle_core::{secrets, twitch};
 use zeroize::Zeroizing;
 
-use crate::runtime;
+use crate::{migrate_logins, runtime};
 
 // Keyring calls stay outside the async runtime: the Secret Service client blocks.
 
 pub fn twitch_login() -> Result<()> {
+    migrate_logins();
     let creds = runtime()?.block_on(async {
         let http = twitch::http_client()?;
         let code = twitch::start_device_login(&http).await?;
@@ -26,14 +28,15 @@ pub fn twitch_login() -> Result<()> {
         println!("Logged in to Twitch as {}.", id.login);
         anyhow::Ok(creds)
     })?;
-    secrets::save_twitch(&creds)?;
+    secrets::save_twitch(MAIN_ACCOUNT, &creds)?;
     println!("Token saved in the OS keyring (service \"stream-idle\").");
     notify_daemon();
     Ok(())
 }
 
 pub fn twitch_logout() -> Result<()> {
-    let Some(creds) = secrets::load_twitch()? else {
+    migrate_logins();
+    let Some(creds) = secrets::load_twitch(MAIN_ACCOUNT)? else {
         println!("Not logged in to Twitch.");
         return Ok(());
     };
@@ -42,7 +45,7 @@ pub fn twitch_logout() -> Result<()> {
     if let Err(e) = revoked {
         eprintln!("warning: could not revoke the token at Twitch: {e:#}");
     }
-    secrets::delete_twitch()?;
+    secrets::delete_twitch(MAIN_ACCOUNT)?;
     println!("Twitch token revoked and deleted from the keyring.");
     notify_daemon();
     Ok(())
@@ -51,6 +54,7 @@ pub fn twitch_logout() -> Result<()> {
 // Kick's login has a captcha and 2FA: from the terminal, the session_token of
 // a browser login is pasted. The GUI (`stream-idle`) has a login window.
 pub fn kick_login() -> Result<()> {
+    migrate_logins();
     let raw = Zeroizing::new(rpassword::prompt_password(
         "Paste your kick.com session_token cookie (input is hidden): ",
     )?);
@@ -65,7 +69,7 @@ pub fn kick_login() -> Result<()> {
             describe_token(&token)
         ));
     };
-    secrets::save_kick(&token)?;
+    secrets::save_kick(MAIN_ACCOUNT, &token)?;
     println!(
         "Logged in to Kick as {name}. Token saved in the OS keyring (service \"stream-idle\")."
     );
@@ -74,7 +78,8 @@ pub fn kick_login() -> Result<()> {
 }
 
 pub fn kick_logout() -> Result<()> {
-    secrets::delete_kick()?;
+    migrate_logins();
+    secrets::delete_kick(MAIN_ACCOUNT)?;
     println!(
         "Kick token deleted from the keyring. Kick may keep that session valid on its side until it expires."
     );
@@ -83,7 +88,10 @@ pub fn kick_logout() -> Result<()> {
 }
 
 fn notify_daemon() {
-    if ipc::send(&Request::CredentialsChanged).is_ok() {
+    let changed = Request::CredentialsChanged {
+        account: Some(MAIN_ACCOUNT.into()),
+    };
+    if ipc::send(&changed).is_ok() {
         println!("The running daemon picked up the change.");
     }
 }

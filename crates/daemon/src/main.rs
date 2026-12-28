@@ -20,9 +20,9 @@ mod shared;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow};
-use stream_idle_core::config::{self, Config, Mode};
+use stream_idle_core::config::{self, Config, MAIN_ACCOUNT, Mode};
 use stream_idle_core::ipc::{self, PlatformStatus, Request};
-use stream_idle_core::redeem;
+use stream_idle_core::{redeem, secrets};
 use stream_idle_core::rewards::Bonus;
 use stream_idle_core::stats::PointsLog;
 use tokio::sync::watch;
@@ -84,6 +84,7 @@ fn daemon() -> Result<()> {
         if created {
             println!("created a config template: add channels, then run `stream-idled reload`");
         }
+        tokio::task::spawn_blocking(migrate_logins).await?;
         let shared = Shared::new(path);
         let cfg = cfg.unwrap_or_else(|e| {
             let msg = format!("{e:#}");
@@ -97,11 +98,17 @@ fn daemon() -> Result<()> {
 
         let mut tasks = tokio::task::JoinSet::new();
         tasks.spawn(farm_twitch::run(
+            MAIN_ACCOUNT.into(),
             shared.clone(),
             cfg_rx.clone(),
             points.clone(),
         ));
-        tasks.spawn(farm_kick::run(shared.clone(), cfg_rx, points));
+        tasks.spawn(farm_kick::run(
+            MAIN_ACCOUNT.into(),
+            shared.clone(),
+            cfg_rx,
+            points,
+        ));
         tasks.spawn(async move {
             if let Err(e) = server::serve(listener, shared, cfg_tx).await {
                 eprintln!("control channel failed: {e:#}");
@@ -117,6 +124,19 @@ fn daemon() -> Result<()> {
         server::cleanup();
         Ok(())
     })
+}
+
+/// Moves the logins of the single-account versions to the account `main`.
+/// Blocking (keyring): call outside the async runtime or in `spawn_blocking`.
+pub fn migrate_logins() {
+    match secrets::migrate_legacy() {
+        Ok(moved) => {
+            for platform in moved {
+                println!("{platform}: login moved to account {MAIN_ACCOUNT}");
+            }
+        }
+        Err(e) => eprintln!("warning: {e:#}"),
+    }
 }
 
 async fn shutdown_signal() -> Result<()> {
@@ -150,7 +170,8 @@ fn site_and_channel(args: &[String]) -> Result<(redeem::Site, String)> {
 
 fn rewards_cmd(args: &[String]) -> Result<()> {
     let (site, channel) = site_and_channel(args)?;
-    let creds = redeem::load_creds(site)?;
+    migrate_logins();
+    let creds = redeem::load_creds(site, MAIN_ACCOUNT)?;
     let list = runtime()?.block_on(redeem::list(&creds, &channel))?;
     match list.balance {
         Some(b) => println!("{channel}: {b} points"),
@@ -185,7 +206,8 @@ fn redeem_cmd(args: &[String]) -> Result<()> {
         .get(3)
         .and_then(|c| c.parse().ok())
         .ok_or_else(|| anyhow!("fourth argument: the cost, as `rewards` lists it\n{USAGE}"))?;
-    let creds = redeem::load_creds(site)?;
+    migrate_logins();
+    let creds = redeem::load_creds(site, MAIN_ACCOUNT)?;
     let rt = runtime()?;
     let list = rt.block_on(redeem::list(&creds, &channel))?;
     let reward = list
@@ -213,9 +235,24 @@ fn print_status() -> Result<()> {
     if let Some(e) = &status.config_error {
         println!("config error (previous config still in use): {e}\n");
     }
-    print_platform("Twitch", &status.twitch);
-    println!();
-    print_platform("Kick", &status.kick);
+    if status.accounts.is_empty() {
+        println!("No accounts: nothing is farmed.");
+    }
+    for (i, a) in status.accounts.iter().enumerate() {
+        if i > 0 {
+            println!();
+        }
+        let nick = |p: &PlatformStatus| p.account.clone().unwrap_or_else(|| "—".into());
+        println!(
+            "[{}] {} — Twitch: {} · Kick: {}",
+            a.id,
+            a.label,
+            nick(&a.twitch),
+            nick(&a.kick)
+        );
+        print_platform("Twitch", &a.twitch);
+        print_platform("Kick", &a.kick);
+    }
     Ok(())
 }
 

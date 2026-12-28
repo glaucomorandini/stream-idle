@@ -9,7 +9,7 @@ use crate::rewards::Reward;
 use crate::secrets::{self, TwitchCreds};
 use crate::twitch::{self, Twitch};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Site {
     Twitch,
     Kick,
@@ -31,14 +31,15 @@ pub enum Creds {
     Kick(Zeroizing<String>),
 }
 
-pub fn load_creds(site: Site) -> Result<Creds> {
+/// The login of one account.
+pub fn load_creds(site: Site, account: &str) -> Result<Creds> {
     match site {
-        Site::Twitch => secrets::load_twitch()?
+        Site::Twitch => secrets::load_twitch(account)?
             .map(Creds::Twitch)
-            .ok_or_else(|| anyhow!("not logged in to Twitch")),
-        Site::Kick => secrets::load_kick()?
+            .ok_or_else(|| anyhow!("account {account} is not logged in to Twitch")),
+        Site::Kick => secrets::load_kick(account)?
             .map(Creds::Kick)
-            .ok_or_else(|| anyhow!("not logged in to Kick")),
+            .ok_or_else(|| anyhow!("account {account} is not logged in to Kick")),
     }
 }
 

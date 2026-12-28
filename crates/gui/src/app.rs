@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, anyhow};
 use eframe::egui::{self, Color32, RichText};
-use stream_idle_core::config::{self, Config, MAX_SLOTS, Mode, PlatformConfig};
+use stream_idle_core::config::{
+    self, Account, Config, MAIN_ACCOUNT, MAX_SLOTS, Mode, PlatformConfig,
+};
 use stream_idle_core::ipc::{self, PlatformStatus, Request};
 use stream_idle_core::redeem::Site;
 use stream_idle_core::rewards::{Bonus, Reward};
@@ -126,6 +128,16 @@ impl Edit {
     }
 }
 
+/// The window edits the account `main` (the first account when there is none).
+fn main_edits(cfg: &Config) -> [Edit; 2] {
+    let main = cfg
+        .account(MAIN_ACCOUNT)
+        .or(cfg.accounts.first())
+        .cloned()
+        .unwrap_or_else(|| Account::new(MAIN_ACCOUNT));
+    [Edit::from(&main.twitch), Edit::from(&main.kick)]
+}
+
 pub struct App {
     path: PathBuf,
     saved: Config,
@@ -153,10 +165,11 @@ impl App {
             ),
         };
         let daemon: Shared<DaemonView> = Arc::default();
+        work::migrate_logins();
         let refresh = work::poll_status(ctx, daemon.clone());
         Self {
             path,
-            edits: [Edit::from(&cfg.twitch), Edit::from(&cfg.kick)],
+            edits: main_edits(&cfg),
             saved: cfg,
             load_error,
             save_msg: None,
@@ -175,10 +188,17 @@ impl App {
 
     /// The edits, normalized the same way a saved file is read back.
     fn edited_config(&self) -> Config {
-        let raw = Config {
-            twitch: self.edits[0].to_config(),
-            kick: self.edits[1].to_config(),
-        };
+        let mut raw = self.saved.clone();
+        if raw.accounts.is_empty() {
+            raw.accounts.push(Account::new(MAIN_ACCOUNT));
+        }
+        let main = raw
+            .accounts
+            .iter()
+            .position(|a| a.id == MAIN_ACCOUNT)
+            .unwrap_or(0);
+        raw.accounts[main].twitch = self.edits[0].to_config();
+        raw.accounts[main].kick = self.edits[1].to_config();
         Config::parse(&raw.to_toml()).unwrap_or(raw)
     }
 
@@ -189,7 +209,7 @@ impl App {
             Ok(()) => {
                 // Re-read so the edits show the normalized names.
                 let cfg = config::load(&self.path).unwrap_or(cfg);
-                self.edits = [Edit::from(&cfg.twitch), Edit::from(&cfg.kick)];
+                self.edits = main_edits(&cfg);
                 self.saved = cfg;
                 self.load_error = None;
                 match ipc::send(&Request::Reload) {
@@ -204,10 +224,14 @@ impl App {
     }
 
     fn platform_ui(&mut self, ui: &mut egui::Ui, p: Platform) {
-        let status = lock(&self.daemon).status.as_ref().map(|s| match p {
-            Platform::Twitch => s.twitch.clone(),
-            Platform::Kick => s.kick.clone(),
-        });
+        let status = lock(&self.daemon)
+            .status
+            .as_ref()
+            .and_then(|s| s.account(MAIN_ACCOUNT))
+            .map(|a| match p {
+                Platform::Twitch => a.twitch.clone(),
+                Platform::Kick => a.kick.clone(),
+            });
         ui.heading(p.name());
         self.account_ui(ui, p, status.as_ref());
         ui.separator();
@@ -650,8 +674,7 @@ impl eframe::App for App {
                         }
                         if dirty {
                             if ui.button("Discard changes").clicked() {
-                                self.edits =
-                                    [Edit::from(&self.saved.twitch), Edit::from(&self.saved.kick)];
+                                self.edits = main_edits(&self.saved);
                             }
                             ui.colored_label(AMBER, "unsaved changes");
                         } else if let Some(msg) = &self.save_msg {

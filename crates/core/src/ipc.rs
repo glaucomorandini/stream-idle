@@ -15,8 +15,12 @@ pub enum Request {
     Status,
     /// Re-read config.toml.
     Reload,
-    /// A login changed in the keyring: reload the tokens.
-    CredentialsChanged,
+    /// A login changed in the keyring: reload the tokens of `account`, or of
+    /// every account when it is `None`.
+    CredentialsChanged {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -30,13 +34,28 @@ pub struct Response {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Status {
-    pub twitch: PlatformStatus,
-    pub kick: PlatformStatus,
+    /// In config order.
+    #[serde(default)]
+    pub accounts: Vec<AccountStatus>,
     /// Set while config.toml is broken (the daemon then farms nothing).
     pub config_error: Option<String>,
     /// The daemon's own RAM and CPU time.
     #[serde(default)]
     pub usage: Option<crate::usage::Usage>,
+}
+
+impl Status {
+    pub fn account(&self, id: &str) -> Option<&AccountStatus> {
+        self.accounts.iter().find(|a| a.id == id)
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AccountStatus {
+    pub id: String,
+    pub label: String,
+    pub twitch: PlatformStatus,
+    pub kick: PlatformStatus,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -151,7 +170,13 @@ mod tests {
         );
         assert_eq!(
             serde_json::from_str::<Request>(r#"{"cmd":"credentials-changed"}"#).unwrap(),
-            Request::CredentialsChanged
+            Request::CredentialsChanged { account: None }
         );
+        let one = Request::CredentialsChanged {
+            account: Some("alt1".into()),
+        };
+        let json = serde_json::to_string(&one).unwrap();
+        assert_eq!(json, r#"{"cmd":"credentials-changed","account":"alt1"}"#);
+        assert_eq!(serde_json::from_str::<Request>(&json).unwrap(), one);
     }
 }

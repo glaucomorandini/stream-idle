@@ -46,7 +46,7 @@ async fn handle(
     BufReader::new(read.take(4096)).read_line(&mut line).await?;
     let resp = match serde_json::from_str::<Request>(&line) {
         Ok(Request::Status) => {
-            let mut status = shared.status();
+            let mut status = shared.status(&cfg_tx.borrow());
             status.usage = usage::of_self();
             Response {
                 ok: true,
@@ -76,7 +76,7 @@ async fn handle(
                 }
             }
         },
-        Ok(Request::CredentialsChanged) => {
+        Ok(Request::CredentialsChanged { .. }) => {
             shared.twitch_creds.notify_one();
             shared.kick_creds.notify_one();
             println!("logins changed: reloading them");
