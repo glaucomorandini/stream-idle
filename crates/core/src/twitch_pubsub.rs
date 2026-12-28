@@ -30,11 +30,7 @@ pub struct Raid {
 /// Runs until `topics` is closed. `topics` holds the channel ids to follow;
 /// raids are sent to `raids`.
 /// `tag` prefixes the log lines, e.g. `twitch[main]`.
-pub async fn run(
-    tag: String,
-    mut topics: watch::Receiver<Vec<String>>,
-    raids: mpsc::Sender<Raid>,
-) {
+pub async fn run(tag: String, mut topics: watch::Receiver<Vec<String>>, raids: mpsc::Sender<Raid>) {
     let mut backoff = Duration::from_secs(2);
     loop {
         // Idle without a socket while nothing is watched.

@@ -179,7 +179,10 @@ impl Farm {
 
     fn fail(&mut self, e: anyhow::Error) {
         if is_unauthorized(&e) {
-            eprintln!("{}: {e:#}: run `stream-idled twitch-login --account {}`", self.tag, self.account);
+            eprintln!(
+                "{}: {e:#}: run `stream-idled twitch-login --account {}`",
+                self.tag, self.account
+            );
             self.session = None;
             self.blocked = true;
             self.stop("login expired");
@@ -253,7 +256,8 @@ impl Farm {
                     (_, false, Mode::Auto) => "auto",
                 };
                 println!(
-                    "{}: slot {} -> {} ({why})", self.tag,
+                    "{}: slot {} -> {} ({why})",
+                    self.tag,
                     i + 1,
                     ch.as_deref().unwrap_or("empty")
                 );
@@ -313,7 +317,10 @@ impl Farm {
         };
         match s.tw.follow(&id).await {
             Ok(()) => {
-                println!("{}: followed {login} (auto follow, notifications off)", self.tag);
+                println!(
+                    "{}: followed {login} (auto follow, notifications off)",
+                    self.tag
+                );
                 self.follows.insert(login.clone(), true);
                 self.log_row(&login, "follow", None, None);
             }
@@ -405,8 +412,8 @@ impl Farm {
         match s.tw.join_raid(&raid.id).await {
             Ok(()) => {
                 println!(
-                    "{}: joined the raid from {from} to {}", self.tag,
-                    raid.target_login
+                    "{}: joined the raid from {from} to {}",
+                    self.tag, raid.target_login
                 );
                 self.log_row(&from, "raid", None, None);
             }
@@ -466,7 +473,8 @@ impl Farm {
                 .cloned()
                 .collect(),
         };
-        self.shared.set_platform(&self.account, Site::Twitch, status);
+        self.shared
+            .set_platform(&self.account, Site::Twitch, status);
     }
 }
 

@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use stream_idle_core::ipc::{self, Request};
-use stream_idle_core::config::MAIN_ACCOUNT;
 use stream_idle_core::{login, secrets};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, StartCause, WindowEvent};
@@ -30,7 +29,8 @@ mod linux;
 const LOGIN_URL: &str = "https://kick.com/login";
 const COOKIE_URL: &str = "https://kick.com";
 
-pub fn run() -> Result<()> {
+/// Logs `account` in to Kick.
+pub fn run(account: &str) -> Result<()> {
     #[cfg(target_os = "linux")]
     linux::start_memory_watchdog();
     let Some(token) = capture_token()? else {
@@ -39,14 +39,14 @@ pub fn run() -> Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let Some((token, account)) = rt.block_on(login::kick_accept(&token))? else {
+    let Some((token, nick)) = rt.block_on(login::kick_accept(&token))? else {
         bail!("Kick did not accept the session from the login window.");
     };
-    secrets::save_kick(MAIN_ACCOUNT, &token)?;
+    secrets::save_kick(account, &token)?;
     let _ = ipc::send(&Request::CredentialsChanged {
-        account: Some(MAIN_ACCOUNT.into()),
+        account: Some(account.into()),
     });
-    println!("Logged in to Kick as {account}.");
+    println!("Logged in to Kick as {nick}.");
     Ok(())
 }
 

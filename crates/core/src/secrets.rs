@@ -53,9 +53,7 @@ fn load(name: &str) -> Result<Option<Zeroizing<String>>> {
     match entry(name)?.get_password() {
         Ok(secret) => Ok(Some(Zeroizing::new(secret))),
         Err(keyring::Error::NoEntry) => Ok(None),
-        Err(e) => {
-            Err(e).with_context(|| format!("cannot read the {name} token from the keyring"))
-        }
+        Err(e) => Err(e).with_context(|| format!("cannot read the {name} token from the keyring")),
     }
 }
 

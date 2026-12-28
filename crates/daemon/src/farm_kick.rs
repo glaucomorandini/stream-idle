@@ -201,7 +201,10 @@ impl Farm {
 
     fn fail(&mut self, e: anyhow::Error) {
         if is_unauthorized(&e) {
-            eprintln!("{}: {e:#}: run `stream-idled kick-login --account {}`", self.tag, self.account);
+            eprintln!(
+                "{}: {e:#}: run `stream-idled kick-login --account {}`",
+                self.tag, self.account
+            );
             self.session = None;
             self.blocked = true;
             self.stop("login expired");
@@ -303,7 +306,8 @@ impl Farm {
                     (_, false, Mode::Auto) => "auto",
                 };
                 println!(
-                    "{}: slot {} -> {} ({why})", self.tag,
+                    "{}: slot {} -> {} ({why})",
+                    self.tag,
                     i + 1,
                     ch.as_deref().unwrap_or("empty")
                 );
@@ -373,7 +377,8 @@ impl Farm {
                     .insert(slug.to_owned(), (followed, Instant::now()));
                 if !followed && was.is_none_or(|(f, _)| f) {
                     println!(
-                        "{}: {slug} is not followed: it earns no points until you follow it", self.tag
+                        "{}: {slug} is not followed: it earns no points until you follow it",
+                        self.tag
                     );
                 }
             }
@@ -486,7 +491,8 @@ async fn watch_loop(tag: String, kick: Kick, slug: String, live: Live, interval:
             backoff = Duration::from_secs(5);
         }
         eprintln!(
-            "{}: {slug}: {e:#}; reconnecting in {}s", tag,
+            "{}: {slug}: {e:#}; reconnecting in {}s",
+            tag,
             backoff.as_secs()
         );
         tokio::time::sleep(backoff).await;

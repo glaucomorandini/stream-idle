@@ -1,22 +1,25 @@
-//! The main window: one column per platform with login, channel list, mode,
-//! slots and live status. "Save and apply" writes config.toml and tells the
-//! daemon to reload it.
+//! The main window: one tab per account. Each tab says which Twitch and Kick
+//! accounts are logged in, then has one column per platform with login,
+//! channel list, mode, slots and live status. "Save and apply" writes
+//! config.toml and tells the daemon to reload it.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, anyhow};
 use eframe::egui::{self, Color32, RichText};
 use stream_idle_core::config::{
-    self, Account, Config, MAIN_ACCOUNT, MAX_SLOTS, Mode, PlatformConfig,
+    self, Account, Config, MAIN_ACCOUNT, MAX_ACCOUNTS, MAX_SLOTS, Mode, PlatformConfig,
 };
-use stream_idle_core::ipc::{self, PlatformStatus, Request};
+use stream_idle_core::ipc::{self, PlatformStatus, Request, Status};
 use stream_idle_core::redeem::Site;
 use stream_idle_core::rewards::{Bonus, Reward};
 use stream_idle_core::usage::{self, Usage};
 use zeroize::Zeroizing;
 
+use crate::accounts::{self, Tone};
 use crate::work::{self, DaemonView, Job, RedeemStep, Shared, lock};
 
 const GREEN: Color32 = Color32::from_rgb(110, 200, 120);
@@ -42,7 +45,7 @@ pub fn run() -> Result<()> {
     .map_err(|e| anyhow!("cannot open the window: {e}"))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Platform {
     Twitch,
     Kick,
@@ -128,28 +131,70 @@ impl Edit {
     }
 }
 
-/// The window edits the account `main` (the first account when there is none).
-fn main_edits(cfg: &Config) -> [Edit; 2] {
-    let main = cfg
-        .account(MAIN_ACCOUNT)
-        .or(cfg.accounts.first())
-        .cloned()
-        .unwrap_or_else(|| Account::new(MAIN_ACCOUNT));
-    [Edit::from(&main.twitch), Edit::from(&main.kick)]
+fn tone_color(t: Tone) -> Color32 {
+    match t {
+        Tone::Good => GREEN,
+        Tone::Bad => RED,
+        Tone::Warn => AMBER,
+        Tone::Muted => Color32::GRAY,
+    }
+}
+
+/// Editable copy of one account.
+#[derive(Clone, PartialEq)]
+struct AccountEdit {
+    id: String,
+    label: String,
+    /// Twitch, Kick.
+    edits: [Edit; 2],
+}
+
+impl AccountEdit {
+    fn from(a: &Account) -> Self {
+        Self {
+            id: a.id.clone(),
+            label: a.label.clone(),
+            edits: [Edit::from(&a.twitch), Edit::from(&a.kick)],
+        }
+    }
+
+    fn to_account(&self) -> Account {
+        Account {
+            id: self.id.clone(),
+            label: self.label.clone(),
+            twitch: self.edits[0].to_config(),
+            kick: self.edits[1].to_config(),
+        }
+    }
+}
+
+fn account_edits(cfg: &Config) -> Vec<AccountEdit> {
+    let mut out: Vec<AccountEdit> = cfg.accounts.iter().map(AccountEdit::from).collect();
+    if out.is_empty() {
+        out.push(AccountEdit::from(&Account::new(MAIN_ACCOUNT)));
+    }
+    out
 }
 
 pub struct App {
     path: PathBuf,
     saved: Config,
-    edits: [Edit; 2],
+    accounts: Vec<AccountEdit>,
+    /// Index of the open tab in `accounts`.
+    selected: usize,
     load_error: Option<String>,
     save_msg: Option<Result<String, String>>,
     daemon: Shared<DaemonView>,
     refresh: Sender<()>,
-    jobs: [Shared<Job>; 2],
+    /// Login and logout jobs per (account id, platform); they outlive tab switches.
+    jobs: HashMap<(String, Platform), Shared<Job>>,
+    /// Deleting the logins of a removed account.
+    removal: Shared<Job>,
+    // Per open tab; reset when the tab changes.
     kick_paste: Zeroizing<String>,
     show_paste: bool,
     confirm_logout: [bool; 2],
+    confirm_remove: bool,
     redeem: Shared<Option<work::RedeemDialog>>,
 }
 
@@ -169,74 +214,258 @@ impl App {
         let refresh = work::poll_status(ctx, daemon.clone());
         Self {
             path,
-            edits: main_edits(&cfg),
+            accounts: account_edits(&cfg),
+            selected: 0,
             saved: cfg,
             load_error,
             save_msg: None,
             daemon,
             refresh,
-            jobs: [
-                Arc::new(Mutex::new(Job::Idle)),
-                Arc::new(Mutex::new(Job::Idle)),
-            ],
+            jobs: HashMap::new(),
+            removal: Arc::default(),
             kick_paste: Zeroizing::new(String::new()),
             show_paste: false,
             confirm_logout: [false, false],
+            confirm_remove: false,
             redeem: Arc::default(),
         }
     }
 
     /// The edits, normalized the same way a saved file is read back.
     fn edited_config(&self) -> Config {
-        let mut raw = self.saved.clone();
-        if raw.accounts.is_empty() {
-            raw.accounts.push(Account::new(MAIN_ACCOUNT));
+        let raw = Config {
+            accounts: self.accounts.iter().map(AccountEdit::to_account).collect(),
+        };
+        Config::parse(&raw.to_toml()).unwrap_or(raw)
+    }
+
+    fn current(&self) -> &AccountEdit {
+        &self.accounts[self.selected]
+    }
+
+    fn is_saved(&self, id: &str) -> bool {
+        self.saved.account(id).is_some()
+    }
+
+    fn job(&mut self, id: &str, p: Platform) -> Shared<Job> {
+        self.jobs.entry((id.to_owned(), p)).or_default().clone()
+    }
+
+    fn select(&mut self, i: usize) {
+        if i != self.selected {
+            self.selected = i;
+            self.kick_paste = Zeroizing::new(String::new());
+            self.show_paste = false;
+            self.confirm_logout = [false, false];
+            self.confirm_remove = false;
         }
-        let main = raw
+    }
+
+    /// Shows the account `id` again after the list was rebuilt.
+    fn reselect(&mut self, id: &str) {
+        self.selected = self
             .accounts
             .iter()
-            .position(|a| a.id == MAIN_ACCOUNT)
-            .unwrap_or(0);
-        raw.accounts[main].twitch = self.edits[0].to_config();
-        raw.accounts[main].kick = self.edits[1].to_config();
-        Config::parse(&raw.to_toml()).unwrap_or(raw)
+            .position(|a| a.id == id)
+            .unwrap_or(0)
+            .min(self.accounts.len() - 1);
+    }
+
+    fn add_account(&mut self) {
+        let id = accounts::next_alt_id(self.accounts.iter().map(|a| a.id.as_str()));
+        self.accounts.push(AccountEdit::from(&Account::new(&id)));
+        self.select(self.accounts.len() - 1);
     }
 
     fn save(&mut self) {
         let cfg = self.edited_config();
+        let open = self.current().id.clone();
         self.save_msg = Some(match config::save(&self.path, &cfg) {
             Err(e) => Err(format!("Not saved: {e:#}")),
             Ok(()) => {
                 // Re-read so the edits show the normalized names.
                 let cfg = config::load(&self.path).unwrap_or(cfg);
-                self.edits = main_edits(&cfg);
+                self.accounts = account_edits(&cfg);
                 self.saved = cfg;
                 self.load_error = None;
-                match ipc::send(&Request::Reload) {
-                    Ok(_) => Ok("Saved and applied.".into()),
-                    Err(_) => {
-                        Ok("Saved. The daemon is not running: it uses this when it starts.".into())
-                    }
-                }
+                self.reselect(&open);
+                Ok(reload_daemon("Saved"))
             }
         });
         let _ = self.refresh.send(());
     }
 
-    fn platform_ui(&mut self, ui: &mut egui::Ui, p: Platform) {
-        let status = lock(&self.daemon)
-            .status
-            .as_ref()
-            .and_then(|s| s.account(MAIN_ACCOUNT))
-            .map(|a| match p {
-                Platform::Twitch => a.twitch.clone(),
-                Platform::Kick => a.kick.clone(),
+    /// Removes the open account: from config.toml at once (other unsaved
+    /// edits stay unsaved), then its logins from the keyring.
+    fn remove_account(&mut self) {
+        if self.accounts.len() <= 1 {
+            return;
+        }
+        let id = self.current().id.clone();
+        let label = self.current().label.clone();
+        if self.is_saved(&id) {
+            let mut cfg = self.saved.clone();
+            cfg.accounts.retain(|a| a.id != id);
+            if cfg.accounts.is_empty() {
+                self.save_msg = Some(Err(
+                    "Not removed: it is the only saved account. Save another account first.".into(),
+                ));
+                self.confirm_remove = false;
+                return;
+            }
+            if let Err(e) = config::save(&self.path, &cfg) {
+                self.save_msg = Some(Err(format!("Not removed: {e:#}")));
+                return;
+            }
+            self.saved = config::load(&self.path).unwrap_or(cfg);
+            self.save_msg = Some(Ok(reload_daemon(&format!("Removed {label}"))));
+            work::forget_account(&self.removal, id.clone());
+        }
+        self.accounts.retain(|a| a.id != id);
+        self.jobs.retain(|(job_id, _), _| *job_id != id);
+        self.confirm_remove = false;
+        let next = self.selected.min(self.accounts.len() - 1);
+        self.selected = usize::MAX;
+        self.select(next);
+        let _ = self.refresh.send(());
+    }
+}
+
+/// Tells the daemon to re-read config.toml; `done` starts the message.
+fn reload_daemon(done: &str) -> String {
+    match ipc::send(&Request::Reload) {
+        Ok(_) => format!("{done} and applied."),
+        Err(_) => format!("{done}. The daemon is not running: it uses this when it starts."),
+    }
+}
+
+impl App {
+    /// One tab per account, titled with the logged-in nicks, and "+ Add account".
+    fn tabs_ui(&mut self, ui: &mut egui::Ui, status: Option<&Status>) {
+        let mut clicked = None;
+        let mut add = false;
+        ui.horizontal_wrapped(|ui| {
+            for (i, a) in self.accounts.iter().enumerate() {
+                let title = accounts::tab_title(
+                    &a.label,
+                    accounts::nick(status, &a.id, Site::Twitch),
+                    accounts::nick(status, &a.id, Site::Kick),
+                );
+                let text = if i == self.selected {
+                    RichText::new(title).strong()
+                } else {
+                    RichText::new(title)
+                };
+                if ui.selectable_label(i == self.selected, text).clicked() {
+                    clicked = Some(i);
+                }
+            }
+            if ui
+                .add_enabled(
+                    self.accounts.len() < MAX_ACCOUNTS,
+                    egui::Button::new("+ Add account"),
+                )
+                .on_disabled_hover_text(format!("At most {MAX_ACCOUNTS} accounts."))
+                .clicked()
+            {
+                add = true;
+            }
+        });
+        if let Some(i) = clicked {
+            self.select(i);
+        }
+        if add {
+            self.add_account();
+        }
+    }
+
+    /// Top of a tab: the account's name, which Twitch and Kick accounts are
+    /// logged in, and removing the account.
+    fn header_ui(&mut self, ui: &mut egui::Ui, status: Option<&Status>) {
+        let i = self.selected;
+        let id = self.accounts[i].id.clone();
+        let saved = self.is_saved(&id);
+        // A login finishing after the removal would leave its token behind.
+        let logging_in = [Platform::Twitch, Platform::Kick].iter().any(|p| {
+            self.jobs
+                .get(&(id.clone(), *p))
+                .is_some_and(|j| lock(j).busy())
+        });
+        let can_remove = self.accounts.len() > 1 && !logging_in;
+        let mut remove = false;
+        ui.horizontal(|ui| {
+            ui.label("Name:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.accounts[i].label)
+                    .char_limit(40)
+                    .desired_width(180.0),
+            );
+            ui.weak(format!("id: {id}"))
+                .on_hover_text("Fixed: the keyring keeps this account's logins under this id.");
+            if !saved {
+                ui.colored_label(AMBER, "new: not saved yet");
+            }
+            if !self.confirm_remove
+                && ui
+                    .add_enabled(can_remove, egui::Button::new("Remove account"))
+                    .on_disabled_hover_text(if logging_in {
+                        "Wait for the login or logout to finish."
+                    } else {
+                        "The last account cannot be removed."
+                    })
+                    .clicked()
+            {
+                self.confirm_remove = true;
+            }
+        });
+        if self.confirm_remove {
+            let label = self.accounts[i].label.clone();
+            ui.horizontal(|ui| {
+                ui.colored_label(
+                    RED,
+                    format!("Remove {label}? Its Twitch and Kick logins are deleted too."),
+                );
+                if ui
+                    .button(RichText::new("Confirm remove").color(RED))
+                    .clicked()
+                {
+                    remove = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    self.confirm_remove = false;
+                }
             });
+        }
+        for site in [Site::Twitch, Site::Kick] {
+            let (text, tone) = accounts::login_line(site, status, &id, saved);
+            ui.colored_label(tone_color(tone), RichText::new(text).strong().size(15.0));
+            let others = accounts::same_login_elsewhere(status, &id, site);
+            if !others.is_empty() {
+                ui.colored_label(
+                    AMBER,
+                    format!(
+                        "This {} account is also logged in on tab {}: both tabs farm the same account.",
+                        accounts::site_name(site),
+                        others.join(", ")
+                    ),
+                );
+            }
+        }
+        if remove {
+            self.remove_account();
+        }
+    }
+
+    fn platform_ui(&mut self, ui: &mut egui::Ui, p: Platform, status: Option<&Status>) {
+        let id = self.current().id.clone();
+        let status = status
+            .and_then(|s| s.account(&id))
+            .map(|a| accounts::platform(a, p.site()).clone());
         ui.heading(p.name());
         self.account_ui(ui, p, status.as_ref());
         ui.separator();
 
-        let edit = &mut self.edits[p.idx()];
+        let edit = &mut self.accounts[self.selected].edits[p.idx()];
         ui.checkbox(&mut edit.enabled, format!("Farm {} points", p.name()));
         match p {
             Platform::Twitch => {
@@ -298,16 +527,18 @@ impl App {
             ui.weak("A slot runs as auto while its pick is offline, and switches back when it goes live.");
         }
         ui.separator();
-        let clicked = status_ui(ui, p, status.as_ref(), &self.edits[p.idx()].channel_list());
+        let channels = self.current().edits[p.idx()].channel_list();
+        let clicked = status_ui(ui, p, status.as_ref(), &channels);
         if let Some(channel) = clicked {
-            work::open_redeem(ui.ctx(), &self.redeem, p.site(), channel);
+            let nick = status.as_ref().and_then(|s| s.account.clone());
+            work::open_redeem(ui.ctx(), &self.redeem, id, nick, p.site(), channel);
         }
     }
 
     /// The redeem dialog, while one is open.
     fn redeem_window(&mut self, ctx: &egui::Context) {
         let mut close = false;
-        let mut confirmed: Option<(Site, String, Reward)> = None;
+        let mut confirmed: Option<(String, Site, String, Reward)> = None;
         {
             let mut guard = lock(&self.redeem);
             let Some(d) = guard.as_mut() else { return };
@@ -315,7 +546,8 @@ impl App {
                 Site::Twitch => "Twitch",
                 Site::Kick => "Kick",
             };
-            egui::Window::new(format!("Redeem on {} ({site_name})", d.channel))
+            let who = d.nick.clone().unwrap_or_else(|| d.account.clone());
+            egui::Window::new(format!("Redeem on {} ({site_name}) as {who}", d.channel))
                 .id(egui::Id::unique("redeem-dialog"))
                 .collapsible(false)
                 .resizable(false)
@@ -390,7 +622,7 @@ impl App {
                         ui.label(format!("Redeem \"{}\" for {} points?", r.title, r.cost));
                         ui.horizontal(|ui| {
                             if ui.add_enabled(!busy, egui::Button::new("Redeem")).clicked() {
-                                confirmed = Some((d.site, d.channel.clone(), r));
+                                confirmed = Some((d.account.clone(), d.site, d.channel.clone(), r));
                                 d.confirm = None;
                             }
                             if ui.button("Cancel").clicked() {
@@ -407,13 +639,24 @@ impl App {
         if close {
             *lock(&self.redeem) = None;
         }
-        if let Some((site, channel, reward)) = confirmed {
-            work::redeem_reward(ctx, &self.redeem, &self.refresh, site, channel, reward);
+        if let Some((account, site, channel, reward)) = confirmed {
+            work::redeem_reward(
+                ctx,
+                &self.redeem,
+                &self.refresh,
+                account,
+                site,
+                channel,
+                reward,
+            );
         }
     }
 
     fn account_ui(&mut self, ui: &mut egui::Ui, p: Platform, status: Option<&PlatformStatus>) {
-        let job = lock(&self.jobs[p.idx()]).clone();
+        let id = self.current().id.clone();
+        let saved = self.is_saved(&id);
+        let job_ref = &self.job(&id, p);
+        let job = lock(job_ref).clone();
         match status {
             Some(s) => {
                 let color = match s.state.as_str() {
@@ -421,27 +664,26 @@ impl App {
                     "login expired" | "not logged in" | "error" => RED,
                     _ => AMBER,
                 };
-                let who = s
-                    .account
-                    .as_deref()
-                    .map(|a| format!(" as {a}"))
-                    .unwrap_or_default();
-                ui.colored_label(color, format!("{}{who}", s.state));
+                ui.colored_label(color, &s.state);
+            }
+            None if !saved => {
+                ui.weak("Save this account to log in.");
             }
             None => {
                 ui.weak("Login state unknown (daemon not running).");
             }
         }
 
-        let busy = job.busy();
+        // An unsaved account is unknown to the daemon and to the CLI: no logins yet.
+        let busy = job.busy() || !saved;
         let ctx = ui.ctx().clone();
-        let (job_ref, refresh) = (&self.jobs[p.idx()], &self.refresh);
+        let refresh = &self.refresh;
         ui.horizontal(|ui| {
             if ui.add_enabled(!busy, egui::Button::new("Log in")).clicked() {
                 self.confirm_logout[p.idx()] = false;
                 match p {
-                    Platform::Twitch => work::twitch_login(&ctx, job_ref, refresh),
-                    Platform::Kick => work::kick_login_window(&ctx, job_ref, refresh),
+                    Platform::Twitch => work::twitch_login(&ctx, job_ref, refresh, id.clone()),
+                    Platform::Kick => work::kick_login_window(&ctx, job_ref, refresh, id.clone()),
                 }
             }
             if p == Platform::Kick
@@ -458,8 +700,8 @@ impl App {
                 {
                     self.confirm_logout[p.idx()] = false;
                     match p {
-                        Platform::Twitch => work::twitch_logout(&ctx, job_ref, refresh),
-                        Platform::Kick => work::kick_logout(&ctx, job_ref, refresh),
+                        Platform::Twitch => work::twitch_logout(&ctx, job_ref, refresh, id.clone()),
+                        Platform::Kick => work::kick_logout(&ctx, job_ref, refresh, id.clone()),
                     }
                 }
                 if ui.button("Cancel").clicked() {
@@ -488,7 +730,7 @@ impl App {
                 {
                     let raw = Zeroizing::new(std::mem::take(&mut *self.kick_paste));
                     self.show_paste = false;
-                    work::kick_paste(&ctx, job_ref, refresh, raw);
+                    work::kick_paste(&ctx, job_ref, refresh, id.clone(), raw);
                 }
             });
         }
@@ -656,12 +898,18 @@ impl eframe::App for App {
             }
             ui.separator();
 
+            let status = lock(&self.daemon).status.clone();
+            self.tabs_ui(ui, status.as_ref());
+            ui.separator();
+
             egui::ScrollArea::vertical()
                 .auto_shrink(false)
                 .show(ui, |ui| {
+                    self.header_ui(ui, status.as_ref());
+                    ui.separator();
                     ui.columns(2, |cols| {
-                        self.platform_ui(&mut cols[0], Platform::Twitch);
-                        self.platform_ui(&mut cols[1], Platform::Kick);
+                        self.platform_ui(&mut cols[0], Platform::Twitch, status.as_ref());
+                        self.platform_ui(&mut cols[1], Platform::Kick, status.as_ref());
                     });
                     ui.separator();
                     let dirty = self.edited_config() != self.saved;
@@ -674,7 +922,9 @@ impl eframe::App for App {
                         }
                         if dirty {
                             if ui.button("Discard changes").clicked() {
-                                self.edits = main_edits(&self.saved);
+                                let open = self.current().id.clone();
+                                self.accounts = account_edits(&self.saved);
+                                self.reselect(&open);
                             }
                             ui.colored_label(AMBER, "unsaved changes");
                         } else if let Some(msg) = &self.save_msg {
@@ -684,6 +934,21 @@ impl eframe::App for App {
                             };
                         }
                     });
+                    match lock(&self.removal).clone() {
+                        Job::Running(m) => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(m);
+                            });
+                        }
+                        Job::Done(m) => {
+                            ui.colored_label(GREEN, m);
+                        }
+                        Job::Failed(m) => {
+                            ui.colored_label(RED, m);
+                        }
+                        Job::Idle | Job::Code { .. } => {}
+                    }
                 });
         });
         self.redeem_window(ui.ctx());

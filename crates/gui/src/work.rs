@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use eframe::egui;
-use stream_idle_core::config::MAIN_ACCOUNT;
 use stream_idle_core::ipc::{self, Request, Status};
 use stream_idle_core::redeem::{self, ChannelRewards, Site};
 use stream_idle_core::rewards::Reward;
@@ -135,9 +134,9 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
 }
 
 /// Tells the running daemon to reload the logins; quiet if it is not running.
-fn notify_daemon() {
+fn notify_daemon(account: &str) {
     let _ = ipc::send(&Request::CredentialsChanged {
-        account: Some(MAIN_ACCOUNT.into()),
+        account: Some(account.into()),
     });
 }
 
@@ -153,53 +152,87 @@ pub fn migrate_logins() {
 
 pub use login::open_url;
 
-pub fn twitch_login(ctx: &egui::Context, job: &Shared<Job>, refresh: &Sender<()>) {
-    spawn_job(ctx, job, refresh, "Asking Twitch for a code…", |set| {
-        let (creds, account) = runtime()?.block_on(async {
-            let http = twitch::http_client()?;
-            let code = twitch::start_device_login(&http).await?;
-            set(Job::Code {
-                code: code.user_code.clone(),
-                uri: code.verification_uri.clone(),
-            });
-            open_url(&code.verification_uri);
-            let creds = twitch::finish_device_login(&http, code).await?;
-            let id = twitch::validate(&http, &creds.access_token).await?;
-            anyhow::Ok((creds, id.login))
-        })?;
-        secrets::save_twitch(MAIN_ACCOUNT, &creds)?;
-        notify_daemon();
-        Ok(format!("Logged in to Twitch as {account}."))
+pub fn twitch_login(ctx: &egui::Context, job: &Shared<Job>, refresh: &Sender<()>, account: String) {
+    spawn_job(
+        ctx,
+        job,
+        refresh,
+        "Asking Twitch for a code…",
+        move |set| {
+            let (creds, nick) = runtime()?.block_on(async {
+                let http = twitch::http_client()?;
+                let code = twitch::start_device_login(&http).await?;
+                set(Job::Code {
+                    code: code.user_code.clone(),
+                    uri: code.verification_uri.clone(),
+                });
+                open_url(&code.verification_uri);
+                let creds = twitch::finish_device_login(&http, code).await?;
+                let id = twitch::validate(&http, &creds.access_token).await?;
+                anyhow::Ok((creds, id.login))
+            })?;
+            secrets::save_twitch(&account, &creds)?;
+            notify_daemon(&account);
+            Ok(format!("Logged in to Twitch as {nick}."))
+        },
+    );
+}
+
+pub fn twitch_logout(
+    ctx: &egui::Context,
+    job: &Shared<Job>,
+    refresh: &Sender<()>,
+    account: String,
+) {
+    spawn_job(ctx, job, refresh, "Logging out of Twitch…", move |_| {
+        let msg = delete_twitch(&account)?;
+        notify_daemon(&account);
+        Ok(msg)
     });
 }
 
-pub fn twitch_logout(ctx: &egui::Context, job: &Shared<Job>, refresh: &Sender<()>) {
-    spawn_job(ctx, job, refresh, "Logging out of Twitch…", |_| {
-        let Some(creds) = secrets::load_twitch(MAIN_ACCOUNT)? else {
-            return Ok("Not logged in to Twitch.".into());
+/// Revokes and deletes an account's Twitch login (blocking).
+fn delete_twitch(account: &str) -> Result<String> {
+    let Some(creds) = secrets::load_twitch(account)? else {
+        return Ok("Not logged in to Twitch.".into());
+    };
+    let revoked = runtime()?
+        .block_on(async { twitch::revoke(&twitch::http_client()?, &creds.access_token).await });
+    secrets::delete_twitch(account)?;
+    Ok(match revoked {
+        Ok(()) => "Logged out of Twitch: token revoked and deleted.".into(),
+        Err(_) => "Logged out of Twitch: token deleted (Twitch did not confirm the revoke).".into(),
+    })
+}
+
+/// Deletes the logins of an account removed from the config. The daemon has
+/// already stopped its farms, so it is not told.
+pub fn forget_account(job: &Shared<Job>, account: String) {
+    *lock(job) = Job::Running(format!("Deleting the logins of {account}…"));
+    let job = job.clone();
+    thread::spawn(move || {
+        let result = delete_twitch(&account).and_then(|_| secrets::delete_kick(&account));
+        *lock(&job) = match result {
+            Ok(()) => Job::Done(format!("Logins of {account} deleted.")),
+            Err(e) => Job::Failed(format!("Logins of {account} not deleted: {e:#}")),
         };
-        let revoked = runtime()?
-            .block_on(async { twitch::revoke(&twitch::http_client()?, &creds.access_token).await });
-        secrets::delete_twitch(MAIN_ACCOUNT)?;
-        notify_daemon();
-        Ok(match revoked {
-            Ok(()) => "Logged out of Twitch: token revoked and deleted.".into(),
-            Err(_) => {
-                "Logged out of Twitch: token deleted (Twitch did not confirm the revoke).".into()
-            }
-        })
     });
 }
 
 /// Opens the Kick login window in a child process. The child saves the token
 /// and notifies the daemon itself; only its final message comes back.
-pub fn kick_login_window(ctx: &egui::Context, job: &Shared<Job>, refresh: &Sender<()>) {
+pub fn kick_login_window(
+    ctx: &egui::Context,
+    job: &Shared<Job>,
+    refresh: &Sender<()>,
+    account: String,
+) {
     spawn_job(
         ctx,
         job,
         refresh,
         "Log in to Kick in the window that opened…",
-        |_| {
+        move |_| {
             let mut child = Command::new(std::env::current_exe()?);
             #[cfg(target_os = "linux")]
             child
@@ -211,7 +244,7 @@ pub fn kick_login_window(ctx: &egui::Context, job: &Shared<Job>, refresh: &Sende
                 stream_idle_core::config::state_dir()?.join("WebView2"),
             );
             let out = child
-                .arg("kick-login-window")
+                .args(["kick-login-window", "--account", &account])
                 .stdin(Stdio::null())
                 .output()?;
             let last = |b: &[u8]| {
@@ -243,6 +276,7 @@ pub fn kick_paste(
     ctx: &egui::Context,
     job: &Shared<Job>,
     refresh: &Sender<()>,
+    account: String,
     raw: Zeroizing<String>,
 ) {
     spawn_job(
@@ -255,23 +289,23 @@ pub fn kick_paste(
             if token.is_empty() {
                 bail!("Nothing was pasted.");
             }
-            let Some((token, account)) = runtime()?.block_on(login::kick_accept(&token))? else {
+            let Some((token, nick)) = runtime()?.block_on(login::kick_accept(&token))? else {
                 return Err(anyhow!(
                     "Kick did not accept this token ({}).",
                     login::describe_token(&token)
                 ));
             };
-            secrets::save_kick(MAIN_ACCOUNT, &token)?;
-            notify_daemon();
-            Ok(format!("Logged in to Kick as {account}."))
+            secrets::save_kick(&account, &token)?;
+            notify_daemon(&account);
+            Ok(format!("Logged in to Kick as {nick}."))
         },
     );
 }
 
-pub fn kick_logout(ctx: &egui::Context, job: &Shared<Job>, refresh: &Sender<()>) {
-    spawn_job(ctx, job, refresh, "Logging out of Kick…", |_| {
-        secrets::delete_kick(MAIN_ACCOUNT)?;
-        notify_daemon();
+pub fn kick_logout(ctx: &egui::Context, job: &Shared<Job>, refresh: &Sender<()>, account: String) {
+    spawn_job(ctx, job, refresh, "Logging out of Kick…", move |_| {
+        secrets::delete_kick(&account)?;
+        notify_daemon(&account);
         Ok("Logged out of Kick: token deleted.".into())
     });
 }
@@ -288,6 +322,10 @@ pub enum RedeemStep {
 
 /// The redeem dialog for one channel (one open at a time).
 pub struct RedeemDialog {
+    /// Whose points are spent.
+    pub account: String,
+    /// That account's nick on the platform, when known.
+    pub nick: Option<String>,
     pub site: Site,
     pub channel: String,
     pub list: Option<ChannelRewards>,
@@ -299,11 +337,13 @@ pub struct RedeemDialog {
 /// Updates the dialog if it still shows `channel` (the user may have closed it).
 fn update_dialog(
     slot: &Shared<Option<RedeemDialog>>,
+    account: &str,
     site: Site,
     channel: &str,
     f: impl FnOnce(&mut RedeemDialog),
 ) {
     if let Some(d) = lock(slot).as_mut()
+        && d.account == account
         && d.site == site
         && d.channel == channel
     {
@@ -311,8 +351,8 @@ fn update_dialog(
     }
 }
 
-fn read_rewards(site: Site, channel: &str) -> Result<ChannelRewards> {
-    let creds = redeem::load_creds(site, MAIN_ACCOUNT)?;
+fn read_rewards(account: &str, site: Site, channel: &str) -> Result<ChannelRewards> {
+    let creds = redeem::load_creds(site, account)?;
     runtime()?.block_on(redeem::list(&creds, channel))
 }
 
@@ -320,10 +360,14 @@ fn read_rewards(site: Site, channel: &str) -> Result<ChannelRewards> {
 pub fn open_redeem(
     ctx: &egui::Context,
     slot: &Shared<Option<RedeemDialog>>,
+    account: String,
+    nick: Option<String>,
     site: Site,
     channel: String,
 ) {
     *lock(slot) = Some(RedeemDialog {
+        account: account.clone(),
+        nick,
         site,
         channel: channel.clone(),
         list: None,
@@ -332,8 +376,8 @@ pub fn open_redeem(
     });
     let (ctx, slot) = (ctx.clone(), slot.clone());
     thread::spawn(move || {
-        let result = read_rewards(site, &channel);
-        update_dialog(&slot, site, &channel, |d| match result {
+        let result = read_rewards(&account, site, &channel);
+        update_dialog(&slot, &account, site, &channel, |d| match result {
             Ok(list) => {
                 d.list = Some(list);
                 d.step = RedeemStep::Ready;
@@ -349,17 +393,20 @@ pub fn redeem_reward(
     ctx: &egui::Context,
     slot: &Shared<Option<RedeemDialog>>,
     refresh: &Sender<()>,
+    account: String,
     site: Site,
     channel: String,
     reward: Reward,
 ) {
-    update_dialog(slot, site, &channel, |d| d.step = RedeemStep::Working);
+    update_dialog(slot, &account, site, &channel, |d| {
+        d.step = RedeemStep::Working;
+    });
     let (ctx, slot, refresh) = (ctx.clone(), slot.clone(), refresh.clone());
     thread::spawn(move || {
-        let result = redeem::load_creds(site, MAIN_ACCOUNT)
+        let result = redeem::load_creds(site, &account)
             .and_then(|creds| runtime()?.block_on(redeem::redeem(&creds, &channel, &reward.id)));
-        let fresh = read_rewards(site, &channel).ok();
-        update_dialog(&slot, site, &channel, |d| {
+        let fresh = read_rewards(&account, site, &channel).ok();
+        update_dialog(&slot, &account, site, &channel, |d| {
             if fresh.is_some() {
                 d.list = fresh;
             }

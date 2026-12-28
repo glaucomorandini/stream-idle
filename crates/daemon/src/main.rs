@@ -25,9 +25,9 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result, anyhow, bail};
 use stream_idle_core::config::{self, Config, MAIN_ACCOUNT, Mode};
 use stream_idle_core::ipc::{self, PlatformStatus, Request};
-use stream_idle_core::{redeem, secrets};
 use stream_idle_core::rewards::Bonus;
 use stream_idle_core::stats::PointsLog;
+use stream_idle_core::{redeem, secrets};
 use tokio::sync::watch;
 use tokio::task::{AbortHandle, JoinSet};
 
@@ -56,9 +56,7 @@ fn run() -> Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let account = take_account(&mut args)?;
     let cmd = args.first().map(String::as_str);
-    if account.is_some()
-        && matches!(cmd, None | Some("run" | "status" | "reload"))
-    {
+    if account.is_some() && matches!(cmd, None | Some("run" | "status" | "reload")) {
         bail!("--account is not used by this command\n{USAGE}");
     }
     match cmd {
@@ -96,7 +94,10 @@ fn take_account(args: &mut Vec<String>) -> Result<Option<String>> {
         None if i < args.len() => args.remove(i),
         None => bail!("--account needs an account id\n{USAGE}"),
     };
-    if args.iter().any(|a| a == "--account" || a.starts_with("--account=")) {
+    if args
+        .iter()
+        .any(|a| a == "--account" || a.starts_with("--account="))
+    {
         bail!("--account is given twice");
     }
     Ok(Some(id))
