@@ -1,6 +1,19 @@
 # stream-idle
 
-stream-idle runs a per-user daemon that collects Twitch and Kick channel points. Open the desktop app to log in, choose channels and see balances. You can close the window while the daemon keeps running.
+stream-idle runs a per-user daemon that collects Twitch and Kick channel points, for up to 8 accounts at once. Open the desktop app to log in, choose channels and see balances. You can close the window while the daemon keeps running.
+
+## Several accounts
+
+The window has one tab per account. Each account has its own Twitch login, Kick login, channels, mode and slots, and the daemon farms all of them at the same time.
+
+- **Add an account:** click **+ Add account**, then **Save and apply**, then log in on the new tab. The login buttons wait until the account is saved.
+- **See who is logged in:** the tab title shows the Twitch and Kick accounts, for example `alt1 (name_tv / name)`. The lines at the top of the tab repeat them. If the same Twitch or Kick account is logged in on two tabs, both tabs show a warning.
+- **Twitch login for another account:** the browser approves the code for the Twitch account it is signed in to. Sign in to the right account, or use a private window, before you approve.
+- **Remove an account:** open its tab and click **Remove account**. This removes it from the config and deletes its logins.
+- **From a terminal:** `stream-idled twitch-login --account alt1` (also `twitch-logout`, `kick-login`, `kick-logout`, `rewards` and `redeem`). Without `--account`, these commands use the account `main`. `stream-idled status` lists every account.
+- **Upgrading from a single-account version:** the config and the saved logins move to the account `main` on their own. After that, an older version no longer finds the logins.
+
+All accounts connect from the same internet address. Twitch and Kick may treat several accounts watching from one address as linked, or as view botting, and restrict them.
 
 ## Windows x64
 
@@ -14,7 +27,7 @@ stream-idle runs a per-user daemon that collects Twitch and Kick channel points.
 1. [Download stream-idle-setup-x64.exe](https://github.com/glaucomorandini/stream-idle/raw/main/dist/stream-idle-setup-x64.exe). The download starts as soon as you click the link. If your browser warns that the file is not commonly downloaded, choose **Keep**.
 2. Open the downloaded file. If Windows shows **Windows protected your PC**, click **More info**, then **Run anyway**. Windows shows this because the installer is not code-signed.
 3. Click **Install**. When setup finishes, leave **Open stream-idle** ticked and click **Finish**.
-4. The stream-idle window opens. It has a Twitch column and a Kick column. Later, open it from the Start menu.
+4. The stream-idle window opens on the tab of your first account, `main`, with a Twitch column and a Kick column. Later, open it from the Start menu.
 5. Log in to Twitch. In the Twitch column, click **Log in**. Your browser opens the Twitch activation page. If it does not, click **Open page**. Sign in to Twitch, enter or confirm the code that the app shows, and approve access.
 6. Log in to Kick. In the Kick column, click **Log in** and sign in to Kick in the window that opens. If that window does not work, click **Paste token** and follow the instructions under it.
 7. Under **Channels**, type the channels to watch, one per line. You can type names or paste channel links.
@@ -33,7 +46,7 @@ $daemon = "$env:LOCALAPPDATA\Programs\stream-idle\stream-idled.exe"
 & $daemon reload
 ```
 
-Windows stores the config at `%APPDATA%\stream-idle\config.toml`, points history at `%LOCALAPPDATA%\stream-idle\points.csv`, and logins in Credential Manager.
+Windows stores the config at `%APPDATA%\stream-idle\config.toml`, points history at `%LOCALAPPDATA%\stream-idle\points.csv`, and logins in Credential Manager, one entry per account and platform.
 
 ### Update
 
@@ -41,7 +54,7 @@ Download the new `stream-idle-setup-x64.exe` and run it. Setup closes the app, s
 
 ### Uninstall
 
-1. To remove your saved logins too, log out of Twitch and Kick in the app first.
+1. To remove your saved logins too, log out of Twitch and Kick on every account tab in the app first.
 2. Open **Settings > Apps > Installed apps** (on Windows 10, **Settings > Apps > Apps & features**).
 3. Find **stream-idle**, click it (or its **...** menu), and choose **Uninstall**.
 
