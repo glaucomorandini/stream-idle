@@ -10,7 +10,7 @@ use stream_idle_core::config::{Config, Mode, PlatformConfig};
 use stream_idle_core::ipc::{PlatformStatus, SlotStatus};
 use stream_idle_core::kick::{Kick, Live};
 use stream_idle_core::redeem::Site;
-use stream_idle_core::scheduler::{self, Rng};
+use stream_idle_core::scheduler;
 use stream_idle_core::stats::PointsLog;
 use stream_idle_core::{Unauthorized, is_unauthorized, rate_limited, secrets};
 use tokio::sync::watch;
@@ -69,7 +69,6 @@ struct Farm {
     slots: Vec<Option<String>>,
     watchers: HashMap<String, Watcher>,
     last_full: Option<Instant>,
-    rng: Rng,
     warned: HashMap<String, String>,
     /// slug -> (followed, when checked). Kick pays points only to followers.
     follows: HashMap<String, (bool, Instant)>,
@@ -101,7 +100,6 @@ pub async fn run(
         slots: Vec::new(),
         watchers: HashMap::new(),
         last_full: None,
-        rng: Rng::from_entropy(),
         warned: HashMap::new(),
         follows: HashMap::new(),
     };
@@ -292,7 +290,7 @@ impl Farm {
                 && self.settings.get(c).is_none_or(|x| x.points_enabled)
                 && self.follows.get(c).is_none_or(|(followed, _)| *followed)
         };
-        let new = scheduler::assign(cfg, eligible, &self.slots, &mut self.rng);
+        let new = scheduler::assign(cfg, eligible, &self.slots);
         for (i, ch) in new.iter().enumerate() {
             if self.slots.get(i) != Some(ch) {
                 let why = match (
@@ -303,7 +301,7 @@ impl Farm {
                     (None, _, _) => "nothing live",
                     (_, true, _) => "manual pick",
                     (_, false, Mode::Manual) => "auto, manual pick offline",
-                    (_, false, Mode::Auto) => "auto",
+                    (_, false, Mode::Auto) => "auto, list order",
                 };
                 println!(
                     "{}: slot {} -> {} ({why})",

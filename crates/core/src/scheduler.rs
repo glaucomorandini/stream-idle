@@ -1,41 +1,18 @@
 //! Slot assignment: which live channels a platform watches.
 //!
 //! Rules (agreed design):
-//! - auto: random live channels from the list; a channel keeps its slot until
-//!   it goes offline;
+//! - auto: the slots hold the first live channels of the list, in list order.
+//!   When a channel higher in the list goes live, it takes the place of the
+//!   lowest one being watched;
 //! - manual: slot N watches `manual[N]` whenever it is live; while it is
 //!   offline the slot runs as auto, and it switches back as soon as the pick
 //!   is live again.
+//!
+//! A channel that stays among the chosen ones keeps its slot number.
 
 use std::collections::HashSet;
 
 use crate::config::{Mode, PlatformConfig};
-
-/// Small xorshift64* generator: enough to pick channels, no dependency.
-pub struct Rng(u64);
-
-impl Rng {
-    pub fn from_entropy() -> Self {
-        let seed = getrandom::u64().unwrap_or_else(|_| {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0x9e37_79b9_7f4a_7c15, |d| d.as_nanos() as u64)
-        });
-        Self::new(seed)
-    }
-
-    pub fn new(seed: u64) -> Self {
-        Self(seed | 1)
-    }
-
-    /// Uniform-enough index in `0..n`. `n` must be > 0.
-    pub fn below(&mut self, n: usize) -> usize {
-        self.0 ^= self.0 >> 12;
-        self.0 ^= self.0 << 25;
-        self.0 ^= self.0 >> 27;
-        (self.0.wrapping_mul(0x2545_f491_4f6c_dd1d) % n as u64) as usize
-    }
-}
 
 /// Every channel whose live state matters: the list plus the manual picks.
 pub fn candidates(cfg: &PlatformConfig) -> Vec<String> {
@@ -62,7 +39,6 @@ pub fn assign(
     cfg: &PlatformConfig,
     is_live: impl Fn(&str) -> bool,
     current: &[Option<String>],
-    rng: &mut Rng,
 ) -> Vec<Option<String>> {
     let n = cfg.slots;
     let mut out: Vec<Option<String>> = vec![None; n];
@@ -77,33 +53,36 @@ pub fn assign(
         }
     }
 
-    // 2. Other slots keep their channel while it is live and still in the list.
+    // 2. The other slots go to the first live channels of the list.
+    let free = out.iter().filter(|s| s.is_none()).count();
+    let wanted: Vec<String> = cfg
+        .channels
+        .iter()
+        .filter(|c| is_live(c) && !taken.contains(*c))
+        .take(free)
+        .cloned()
+        .collect();
+
+    // 3. A wanted channel already in a free slot keeps that slot.
     for (i, slot) in out.iter_mut().enumerate() {
         if slot.is_some() {
             continue;
         }
         if let Some(Some(c)) = current.get(i)
-            && is_live(c)
-            && cfg.channels.contains(c)
-            && !taken.contains(c)
+            && wanted.contains(c)
+            && taken.insert(c.clone())
         {
-            taken.insert(c.clone());
             *slot = Some(c.clone());
         }
     }
 
-    // 3. Empty slots get random live channels from the list.
-    let mut pool: Vec<&String> = cfg
-        .channels
-        .iter()
-        .filter(|c| is_live(c) && !taken.contains(*c))
-        .collect();
+    // 4. The other wanted channels fill the remaining slots, in list order.
+    let mut rest = wanted.into_iter().filter(|c| !taken.contains(c));
     for slot in out.iter_mut().filter(|s| s.is_none()) {
-        if pool.is_empty() {
-            break;
+        match rest.next() {
+            Some(c) => *slot = Some(c),
+            None => break,
         }
-        let picked = pool.swap_remove(rng.below(pool.len()));
-        *slot = Some(picked.clone());
     }
     out
 }
@@ -133,42 +112,51 @@ mod tests {
     }
 
     #[test]
-    fn auto_fills_slots_with_distinct_live_channels() {
+    fn auto_watches_the_first_live_channels_in_list_order() {
         let c = cfg(&["a", "b", "c", "d"], Mode::Auto, 2, &[]);
-        for seed in 1..50 {
-            let out = assign(&c, live(&["a", "c", "d"]), &[], &mut Rng::new(seed));
-            let (x, y) = (out[0].clone().unwrap(), out[1].clone().unwrap());
-            assert_ne!(x, y);
-            assert!(["a", "c", "d"].contains(&x.as_str()) && ["a", "c", "d"].contains(&y.as_str()));
-        }
+        let out = assign(&c, live(&["d", "c", "a"]), &[]);
+        assert_eq!(out, slots(&[Some("a"), Some("c")]));
     }
 
     #[test]
-    fn auto_keeps_a_channel_until_it_goes_offline() {
+    fn chosen_channels_keep_their_slot_number() {
+        let c = cfg(&["a", "b", "c"], Mode::Auto, 2, &[]);
+        let now = slots(&[Some("c"), Some("a")]);
+        let out = assign(&c, live(&["a", "b", "c"]), &now);
+        // "b" outranks "c": it takes c's slot; "a" stays where it is.
+        assert_eq!(out, slots(&[Some("b"), Some("a")]));
+        let out = assign(&c, live(&["a", "c"]), &now);
+        assert_eq!(out, now);
+    }
+
+    #[test]
+    fn a_higher_channel_going_live_replaces_the_lowest_one() {
+        let c = cfg(&["a", "b", "c", "d"], Mode::Auto, 2, &[]);
+        let now = assign(&c, live(&["c", "d"]), &[]);
+        assert_eq!(now, slots(&[Some("c"), Some("d")]));
+        let out = assign(&c, live(&["a", "c", "d"]), &now);
+        assert_eq!(out, slots(&[Some("c"), Some("a")]));
+    }
+
+    #[test]
+    fn a_channel_going_offline_frees_its_slot_for_the_next_one() {
         let c = cfg(&["a", "b", "c"], Mode::Auto, 2, &[]);
         let now = slots(&[Some("a"), Some("b")]);
-        let out = assign(&c, live(&["a", "b", "c"]), &now, &mut Rng::new(7));
-        assert_eq!(out, now);
-        let out = assign(&c, live(&["a", "c"]), &now, &mut Rng::new(7));
-        assert_eq!(out, slots(&[Some("a"), Some("c")]));
+        let out = assign(&c, live(&["b", "c"]), &now);
+        assert_eq!(out, slots(&[Some("c"), Some("b")]));
     }
 
     #[test]
     fn slots_stay_empty_when_nothing_is_live() {
         let c = cfg(&["a", "b"], Mode::Auto, 3, &[]);
-        let out = assign(&c, live(&["b"]), &[], &mut Rng::new(3));
+        let out = assign(&c, live(&["b"]), &[]);
         assert_eq!(out, slots(&[Some("b"), None, None]));
     }
 
     #[test]
     fn channel_removed_from_list_loses_its_slot() {
         let c = cfg(&["b"], Mode::Auto, 1, &[]);
-        let out = assign(
-            &c,
-            live(&["a", "b"]),
-            &slots(&[Some("a")]),
-            &mut Rng::new(3),
-        );
+        let out = assign(&c, live(&["a", "b"]), &slots(&[Some("a")]));
         assert_eq!(out, slots(&[Some("b")]));
     }
 
@@ -176,12 +164,12 @@ mod tests {
     fn manual_offline_pick_falls_back_to_auto_then_switches_back() {
         let c = cfg(&["a", "b", "c"], Mode::Manual, 2, &["a", "b"]);
         // "a" offline: slot 0 runs as auto (only "c" is free), slot 1 holds its pick.
-        let out = assign(&c, live(&["b", "c"]), &[], &mut Rng::new(5));
+        let out = assign(&c, live(&["b", "c"]), &[]);
         assert_eq!(out, slots(&[Some("c"), Some("b")]));
         assert!(!holds_manual_pick(&c, 0, out[0].as_deref()));
         assert!(holds_manual_pick(&c, 1, out[1].as_deref()));
         // "a" is live again: slot 0 switches back right away.
-        let out = assign(&c, live(&["a", "b", "c"]), &out, &mut Rng::new(5));
+        let out = assign(&c, live(&["a", "b", "c"]), &out);
         assert_eq!(out, slots(&[Some("a"), Some("b")]));
     }
 
@@ -189,20 +177,22 @@ mod tests {
     fn manual_pick_takes_its_slot_back_from_another_slot() {
         let c = cfg(&["a", "b", "c"], Mode::Manual, 2, &["a"]);
         // Slot 1 holds "a" as an auto fallback; "a" belongs to slot 0.
-        let out = assign(
-            &c,
-            live(&["a", "c"]),
-            &slots(&[Some("c"), Some("a")]),
-            &mut Rng::new(9),
-        );
+        let out = assign(&c, live(&["a", "c"]), &slots(&[Some("c"), Some("a")]));
         assert_eq!(out, slots(&[Some("a"), Some("c")]));
+    }
+
+    #[test]
+    fn manual_free_slots_follow_list_order() {
+        let c = cfg(&["a", "b", "c", "d"], Mode::Manual, 3, &["", "d"]);
+        let out = assign(&c, live(&["c", "b", "d"]), &[]);
+        assert_eq!(out, slots(&[Some("b"), Some("d"), Some("c")]));
     }
 
     #[test]
     fn manual_pick_outside_the_list_is_watched() {
         let c = cfg(&["a"], Mode::Manual, 2, &["z"]);
         assert_eq!(candidates(&c), ["a", "z"]);
-        let out = assign(&c, live(&["a", "z"]), &[], &mut Rng::new(1));
+        let out = assign(&c, live(&["a", "z"]), &[]);
         assert_eq!(out, slots(&[Some("z"), Some("a")]));
     }
 
@@ -210,7 +200,7 @@ mod tests {
     fn auto_mode_ignores_manual_picks() {
         let c = cfg(&["a", "b"], Mode::Auto, 1, &["z"]);
         assert_eq!(candidates(&c), ["a", "b"]);
-        let out = assign(&c, live(&["z"]), &[], &mut Rng::new(1));
+        let out = assign(&c, live(&["z"]), &[]);
         assert_eq!(out, slots(&[None]));
     }
 
@@ -218,15 +208,9 @@ mod tests {
     fn blank_manual_pick_leaves_the_slot_on_auto() {
         let c = cfg(&["a", "b"], Mode::Manual, 2, &["", "b"]);
         assert_eq!(candidates(&c), ["a", "b"]);
-        let out = assign(&c, live(&["a", "b"]), &[], &mut Rng::new(1));
+        let out = assign(&c, live(&["a", "b"]), &[]);
         assert_eq!(out, slots(&[Some("a"), Some("b")]));
         assert!(!holds_manual_pick(&c, 0, out[0].as_deref()));
         assert!(holds_manual_pick(&c, 1, out[1].as_deref()));
-    }
-
-    #[test]
-    fn rng_stays_in_range() {
-        let mut r = Rng::new(42);
-        assert!((0..1000).all(|_| r.below(3) < 3));
     }
 }

@@ -127,10 +127,11 @@ const HEADER: &str = r#"# stream-idle configuration. No secrets here: logins liv
 #   label  the name the window shows.
 #
 # Per platform:
-#   channels     channels to farm, by name or URL,
+#   channels     channels to farm, by name or URL, in order of preference,
 #                e.g. ["channel1", "https://www.twitch.tv/channel2"].
-#   mode         "auto": watch random live channels from the list, each until
-#                it goes offline.
+#   mode         "auto": watch the first live channels of the list, in list
+#                order. A channel higher in the list that goes live replaces
+#                the lowest one being watched.
 #                "manual": slot N watches manual[N]; while that channel is
 #                offline the slot runs as auto, and it switches back as soon as
 #                the channel is live again. Use "" for a slot without a pick,

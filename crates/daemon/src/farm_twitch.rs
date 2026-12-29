@@ -9,7 +9,7 @@ use anyhow::Result;
 use stream_idle_core::config::{Config, Mode, PlatformConfig};
 use stream_idle_core::ipc::{PlatformStatus, SlotStatus};
 use stream_idle_core::redeem::Site;
-use stream_idle_core::scheduler::{self, Rng};
+use stream_idle_core::scheduler;
 use stream_idle_core::stats::PointsLog;
 use stream_idle_core::twitch::{self, StreamInfo, Twitch};
 use stream_idle_core::twitch_pubsub::{self, Raid};
@@ -49,7 +49,6 @@ struct Farm {
     earned: i64,
     slots: Vec<Option<String>>,
     last_full: Option<Instant>,
-    rng: Rng,
     raid_topics: watch::Sender<Vec<String>>,
     /// The raid listener, stopped with the farm.
     pubsub: JoinHandle<()>,
@@ -89,7 +88,6 @@ pub async fn run(
         earned: 0,
         slots: Vec::new(),
         last_full: None,
-        rng: Rng::from_entropy(),
         raid_topics: topics_tx,
         pubsub,
         joined_raids: HashSet::new(),
@@ -237,12 +235,7 @@ impl Farm {
             self.follows.clear();
         }
 
-        let new = scheduler::assign(
-            cfg,
-            |c| self.live.contains_key(c),
-            &self.slots,
-            &mut self.rng,
-        );
+        let new = scheduler::assign(cfg, |c| self.live.contains_key(c), &self.slots);
         for (i, ch) in new.iter().enumerate() {
             if self.slots.get(i) != Some(ch) {
                 let why = match (
@@ -253,7 +246,7 @@ impl Farm {
                     (None, _, _) => "nothing live",
                     (_, true, _) => "manual pick",
                     (_, false, Mode::Manual) => "auto, manual pick offline",
-                    (_, false, Mode::Auto) => "auto",
+                    (_, false, Mode::Auto) => "auto, list order",
                 };
                 println!(
                     "{}: slot {} -> {} ({why})",

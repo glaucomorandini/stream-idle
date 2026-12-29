@@ -3,7 +3,7 @@
 //! channel list, mode, slots and live status. "Save and apply" writes
 //! config.toml and tells the daemon to reload it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
@@ -480,6 +480,7 @@ impl App {
             }
         }
         ui.label("Channels, one per line (names or links):");
+        ui.weak("Order matters: the first live channels of this list are watched. A channel higher up that goes live replaces the lowest one being watched.");
         // Long lists scroll inside the box instead of growing past the screen.
         egui::ScrollArea::vertical()
             .id_salt(("channels-edit", p.idx()))
@@ -494,7 +495,7 @@ impl App {
             });
         ui.horizontal(|ui| {
             ui.label("Mode:");
-            ui.radio_value(&mut edit.mode, Mode::Auto, "Auto (random live)");
+            ui.radio_value(&mut edit.mode, Mode::Auto, "Auto (list order)");
             ui.radio_value(&mut edit.mode, Mode::Manual, "Manual");
         });
         ui.horizontal(|ui| {
@@ -809,7 +810,7 @@ fn status_ui(
                 egui::Grid::new(("channels", id))
                     .striped(true)
                     .show(ui, |ui| {
-                        for c in channels {
+                        for c in by_points(channels, &s.balances) {
                             ui.label(c);
                             if s.live.contains(c) {
                                 ui.colored_label(GREEN, "● live");
@@ -848,6 +849,15 @@ fn status_ui(
             });
     }
     clicked
+}
+
+/// The channels with the most points first; channels without a known
+/// balance last, in list order.
+fn by_points<'a>(channels: &'a [String], balances: &BTreeMap<String, i64>) -> Vec<&'a String> {
+    let mut sorted: Vec<&String> = channels.iter().collect();
+    // A stable sort keeps the list order among equal balances.
+    sorted.sort_by_key(|c| std::cmp::Reverse(balances.get(*c).map_or(i64::MIN, |b| *b)));
+    sorted
 }
 
 /// "13.7 MB · 0.1% CPU", or a dash when unknown.
@@ -952,5 +962,23 @@ impl eframe::App for App {
                 });
         });
         self.redeem_window(ui.ctx());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channels_with_more_points_come_first() {
+        let channels: Vec<String> = ["a", "b", "c", "d", "e"].map(String::from).to_vec();
+        let balances: BTreeMap<String, i64> = [("b", 50), ("c", 900), ("d", 50), ("a", 0)]
+            .map(|(k, v)| (k.to_string(), v))
+            .into();
+        let order: Vec<&str> = by_points(&channels, &balances)
+            .into_iter()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(order, ["c", "b", "d", "a", "e"]);
     }
 }
